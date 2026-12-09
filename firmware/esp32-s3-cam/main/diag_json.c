@@ -239,6 +239,8 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     APPEND("\"rfid\":{");
     APPEND("\"state\":");               n += put_json_string(out + n, size - (size_t)n, s->rfid_state ? s->rfid_state : "");
     APPEND(",\"last_round\":");         n += put_json_string(out + n, size - (size_t)n, s->rfid_last_round ? s->rfid_last_round : "never");
+    APPEND(",\"current\":");           n += put_json_string(out + n, size - (size_t)n, s->rfid_current ? s->rfid_current : "never");
+    APPEND(",\"stale_after_ms\":%lld", (long long)s->rfid_stale_after_ms);
     APPEND(",\"last_round_ok\":");
     if (s->rfid_last_round_ok < 0) {
         APPEND("null");
@@ -257,9 +259,30 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     APPEND("\"state\":");               n += put_json_string(out + n, size - (size_t)n, s->mag_state ? s->mag_state : "");
     APPEND(",\"channels\":%d", s->mag_channels);
     APPEND(",\"ok_channels\":%d", s->mag_ok_channels);
+    APPEND(",\"stale_channels\":%d", s->mag_stale_channels);
     APPEND(",\"failing_channels\":%d", s->mag_failing_channels);
     APPEND(",\"last_ok_age_ms\":");
     n += put_age(out, size, n, s->mag_last_ok_age_ms);
+    /*
+     * Per channel, because that is the unit "works" actually has. The aggregate alone hid a
+     * single dead sensor behind three healthy ones, and hid a whole strip of stale ones
+     * behind an "ok" that counted neither.
+     */
+    APPEND(",\"channels_detail\":[");
+    for (int i = 0; i < s->mag_channels && i < 8; i++) {
+        if (i) {
+            APPEND(",");
+        }
+        APPEND("{\"channel\":%d,\"state\":", s->mag_ch[i].channel);
+        n += put_json_string(out + n, size - (size_t)n, s->mag_ch[i].state ? s->mag_ch[i].state : "");
+        APPEND(",\"ok\":%s", s->mag_ch[i].ok ? "true" : "false");
+        APPEND(",\"reads\":%u", (unsigned)s->mag_ch[i].reads);
+        APPEND(",\"errors\":%u", (unsigned)s->mag_ch[i].errors);
+        APPEND(",\"last_ok_age_ms\":");
+        n += put_age(out, size, n, s->mag_ch[i].last_ok_age_ms);
+        APPEND("}");
+    }
+    APPEND("]");
     APPEND(",\"history\":{\"reads\":%u,\"errors\":%u}",
            (unsigned)s->mag_reads, (unsigned)s->mag_errors);
     APPEND("}");

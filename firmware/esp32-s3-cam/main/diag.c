@@ -176,19 +176,26 @@ static void fill_snapshot(diag_snapshot_t *s)
      */
 #ifdef HAVE_MAG
     {
-        mag_channel_diag_t channels[8];   /* more than the mux has channels */
+        mag_channel_diag_t channels[8];
         int n = mag_diag_channels(channels, 8);
-        int ok_count = 0;
-        int failing = 0;
+        int ok_count = 0, stale_count = 0, failing = 0;
         int64_t freshest = -1;
         uint32_t reads = 0, errors = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n && i < 8; i++) {
+            s->mag_ch[i].channel = channels[i].channel;
+            s->mag_ch[i].state = channels[i].state;
+            s->mag_ch[i].ok = channels[i].ok;
+            s->mag_ch[i].reads = channels[i].reads;
+            s->mag_ch[i].errors = channels[i].errors;
+            s->mag_ch[i].last_ok_age_ms = channels[i].last_ok_age_ms;
+
             reads += channels[i].reads;
             errors += channels[i].errors;
             if (strcmp(channels[i].state, "ok") == 0) {
                 ok_count++;
-            } else if (strcmp(channels[i].state, "failing") == 0
-                       || strcmp(channels[i].state, "never") == 0) {
+            } else if (strcmp(channels[i].state, "stale") == 0) {
+                stale_count++;
+            } else {
                 failing++;
             }
             if (channels[i].last_ok_age_ms >= 0 &&
@@ -198,18 +205,27 @@ static void fill_snapshot(diag_snapshot_t *s)
         }
         s->mag_channels = n;
         s->mag_ok_channels = ok_count;
+        s->mag_stale_channels = stale_count;
         s->mag_failing_channels = failing;
         s->mag_last_ok_age_ms = freshest;
         s->mag_reads = reads;
         s->mag_errors = errors;
+        /*
+         * The first version counted only ok and failing, so a channel that had stopped
+         * (state "stale") fell through both and a strip of dead-but-recently-alive sensors
+         * reported "ok". Every channel now has to be ok for the module to be ok, and a
+         * module of only stale channels says so.
+         */
         if (n == 0) {
             s->mag_state = "absent";
-        } else if (failing == n) {
-            s->mag_state = "error";
-        } else if (failing > 0) {
-            s->mag_state = "degraded";
-        } else {
+        } else if (ok_count == n) {
             s->mag_state = "ok";
+        } else if (ok_count == 0 && stale_count == n) {
+            s->mag_state = "stale";
+        } else if (ok_count == 0) {
+            s->mag_state = "error";
+        } else {
+            s->mag_state = "degraded";
         }
     }
 #else
@@ -224,17 +240,21 @@ static void fill_snapshot(diag_snapshot_t *s)
         s->rfid_polls = h.polls;
         s->rfid_errors = h.errors;
         s->rfid_last_round = h.last_round;
+        s->rfid_current = h.current;
         s->rfid_last_round_ok = h.last_round_ok;
         s->rfid_last_round_age_ms = h.last_round_age_ms;
+        s->rfid_stale_after_ms = h.stale_after_ms;
         s->rfid_tags = h.tags;
         /*
-         * Four answers, not two. "No tag in the field" and "the reader is not answering" look
-         * identical from a tag count, and the difference is the whole diagnosis: one means
-         * drive the car, the other means move the reader.
+         * Five answers. "No tag" and "the reader stopped" look identical from a tag count,
+         * and "the reader stopped" must not be reported as "the field is empty" - that is
+         * the same mistake as calling an unexamined bay EMPTY.
          */
-        if (h.polls == 0 && h.last_round_ok < 0) {
+        if (strcmp(h.current, "never") == 0) {
             s->rfid_state = "no-data";
-        } else if (h.last_round_ok == 0) {
+        } else if (strcmp(h.current, "stale") == 0) {
+            s->rfid_state = "stale";
+        } else if (strcmp(h.current, "error") == 0) {
             s->rfid_state = "error";
         } else if (h.tags > 0) {
             s->rfid_state = "tag-present";

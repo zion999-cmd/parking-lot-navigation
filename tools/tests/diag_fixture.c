@@ -16,7 +16,7 @@
 static void base(diag_snapshot_t *s)
 {
     memset(s, 0, sizeof(*s));
-    s->firmware = "0.2.88";
+    s->firmware = "0.2.89";
     s->ip = "192.168.3.118";
     s->wifi_state = "connected";
     s->wifi_configured = 1;
@@ -68,6 +68,8 @@ static void base(diag_snapshot_t *s)
 
     s->rfid_state = "no-tag";
     s->rfid_last_round = "ok";
+    s->rfid_current = "ok";
+    s->rfid_stale_after_ms = 1600;
     s->rfid_last_round_ok = 1;
     s->rfid_last_round_age_ms = 240;
     s->rfid_polls = 8123;
@@ -75,6 +77,14 @@ static void base(diag_snapshot_t *s)
 
     s->mag_state = "ok";
     s->mag_channels = 4;
+    for (int i = 0; i < 4; i++) {
+        s->mag_ch[i].channel = (uint8_t)i;
+        s->mag_ch[i].state = "ok";
+        s->mag_ch[i].ok = 1;
+        s->mag_ch[i].reads = 22000 + (uint32_t)i * 111;
+        s->mag_ch[i].errors = i;
+        s->mag_ch[i].last_ok_age_ms = 150 + i * 20;
+    }
     s->mag_ok_channels = 4;
     s->mag_failing_channels = 0;
     s->mag_last_ok_age_ms = 180;
@@ -138,9 +148,15 @@ int main(int argc, char **argv)
         s.led_doc_ts = -1;
         s.rfid_state = "error";
         s.rfid_last_round = "timeout";
+        s.rfid_current = "error";
         s.rfid_last_round_ok = 0;
         s.rfid_last_round_age_ms = 300;
         s.mag_state = "error";
+        for (int i = 0; i < 4; i++) {
+            s.mag_ch[i].state = "failing";
+            s.mag_ch[i].ok = 0;
+            s.mag_ch[i].last_ok_age_ms = -1;
+        }
         s.mag_ok_channels = 0;
         s.mag_failing_channels = 4;
         s.mag_last_ok_age_ms = -1;

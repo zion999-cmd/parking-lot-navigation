@@ -205,9 +205,12 @@ def test_S3_stopped_publication_is_not_reported_as_bad_perception(tmp_path):
                   "last_frame_age_s": 0.1, "frames_received": 900, "receive_fps": 27.0,
                   "frames_skipped": 0, "decode_failures": 0, "reconnects": 0, "last_error": ""},
         "analysis": {"frames_analyzed": 899, "last_analyzed_age_s": 0.1, "analyze_fps": 26.0},
-        # Perception is running; the write is what failed.
+        # Perception is running; the write is what failed. Two paths, two records.
         "publish": {"ok": False, "error": "OSError: [Errno 28] No space left on device",
-                    "last_write_at": int(now - 30), "write_failures": 12},
+                    "attempts": 12, "failures": 12,
+                    "last_success_at": int(now - 40), "last_success_age_s": 40.0},
+        "diagnostics_write": {"ok": True, "error": "", "attempts": 900, "failures": 0,
+                              "last_success_at": int(now), "last_success_age_s": 0.1},
     }), encoding="utf-8")
     state = out / "parking_state.json"
     state.write_text(json.dumps({"timestamp": int(now - 30),
@@ -455,8 +458,14 @@ def test_runtime_document_is_rate_limited(tmp_path):
 def test_runtime_document_write_failure_is_recorded_not_raised():
     diag = runtime_diag.RuntimeDiagnostics("/nonexistent-dir/x/rt.json")
     assert diag.publish(now=1000.0) is False
-    assert diag.publish_ok is False
-    assert diag.document()["publish"]["write_failures"] == 1
+    # The diagnostic file's failure is its own record, and it must not touch the business
+    # document's verdict - which has not even been attempted yet.
+    assert diag.diag_write.ok is False
+    assert diag.diag_write.failures == 1
+    assert diag.state_write.ok is None, "未尝试写入业务文件，不能报成功也不能报失败"
+    document = diag.document()
+    assert document["diagnostics_write"]["failures"] == 1
+    assert document["publish"]["ok"] is None
 
 
 # ---------------------------------------------------------------------------

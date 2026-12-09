@@ -459,4 +459,21 @@ void rfid_health(rfid_health_t *out)
         }
     }
     out->ports_with_select_failures = failing;
+
+    /*
+     * Three poll periods plus a guard. A round that has not completed in that window means
+     * the task is not running, not that the field is empty - and reporting "no tag" from a
+     * stopped task is the same lie as reporting EMPTY for a bay nobody looked at.
+     */
+    const int64_t period = (CONFIG_RFID_POLL_MS > 0) ? CONFIG_RFID_POLL_MS : 200;
+    out->stale_after_ms = period * 3 + 1000;
+    if (s_last_round_ok < 0) {
+        out->current = "never";
+    } else if (out->last_round_age_ms > out->stale_after_ms) {
+        out->current = "stale";
+    } else if (!s_last_round_ok) {
+        out->current = "error";
+    } else {
+        out->current = "ok";
+    }
 }

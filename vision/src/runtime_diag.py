@@ -49,6 +49,42 @@ SCHEMA = "p0015.runtime/1"
 MIN_INTERVAL_S = 0.5
 
 
+class _WriteRecord:
+    """Outcome of one write path: what happened, when it last worked, how often it failed.
+
+    `ok` starts as None rather than True. "Has not been attempted" is a different answer from
+    "worked", and a diagnostic that assumes success before trying is the one thing a
+    diagnostic must not do.
+    """
+
+    def __init__(self):
+        self.ok: Optional[bool] = None
+        self.error = ""
+        self.last_success_at = 0.0
+        self.failures = 0
+        self.attempts = 0
+
+    def note(self, ok: bool, error: str = "", now: Optional[float] = None) -> None:
+        self.attempts += 1
+        self.ok = bool(ok)
+        if ok:
+            self.error = ""
+            self.last_success_at = now if now is not None else time.time()
+        else:
+            self.error = error or "write failed"
+            self.failures += 1
+
+    def as_document(self, now: float) -> dict:
+        return {
+            "ok": self.ok,
+            "error": self.error,
+            "attempts": self.attempts,
+            "failures": self.failures,
+            "last_success_at": int(self.last_success_at) if self.last_success_at else 0,
+            "last_success_age_s": _optional_age(now, self.last_success_at),
+        }
+
+
 def _optional_age(now: float, stamp: Optional[float]) -> Optional[float]:
     """Age of a timestamp, or None when it never happened.
 
@@ -85,8 +121,16 @@ class RuntimeDiagnostics:
         self.last_new_frame_analyzed_at = 0.0
 
         self.last_error = ""
-        self.publish_ok = True
-        self.publish_error = ""
+
+        # Two independent write paths, deliberately not sharing a variable.
+        #
+        # parking_state.json is the business contract and runtime_diag.json is a diagnostic.
+        # They failed together once only because they were the same flag: writing the
+        # diagnostic file succeeded and that "cleared" the state-document failure, so the
+        # page reported publishing healthy while the navigation page was reading a stale
+        # file. `None` means "not attempted yet", which is neither success nor failure.
+        self.state_write = _WriteRecord()      # parking_state.json
+        self.diag_write = _WriteRecord()       # runtime_diag.json
 
     # -- facts the loop pushes in -------------------------------------------
 
@@ -175,35 +219,34 @@ class RuntimeDiagnostics:
                 "loop_fps": (round(self.iterations / max(now - self.started_at, 1e-6), 2)
                              if self.started_at else None),
             },
-            "publish": {
-                "ok": self.publish_ok,
-                "error": self.publish_error,
-                "last_write_at": int(self._last_write) if self._last_write else 0,
-                "write_failures": self._write_failures,
-                "last_write_age_s": _optional_age(now, self._last_write),
-            },
+            # The business document's write result, and the diagnostic document's, reported
+            # separately and never merged.
+            "publish": self.state_write.as_document(now),
+            "diagnostics_write": self.diag_write.as_document(now),
         }
 
     def publish(self, camera_stats=None, now: Optional[float] = None) -> bool:
-        """Write the document if enough time has passed. Never raises into the loop."""
+        """Write the diagnostic document if enough time has passed. Never raises.
+
+        The throttle covers failures as well as successes: a full disk or a directory that
+        cannot be created would otherwise be retried on every frame, turning a storage fault
+        into a busy loop.
+        """
         now = now if now is not None else time.time()
         if not self.path:
             return False
         if now - self._last_write < MIN_INTERVAL_S:
             return False
+        self._last_write = now          # spent whether or not the write works
         document = self.document(camera_stats, now)
         try:
             contract.write_json(self.path, document)
         except OSError as exc:
-            self._write_failures += 1
-            self.publish_ok = False
-            self.publish_error = f"{type(exc).__name__}: {exc}"
+            self.diag_write.note(False, f"{type(exc).__name__}: {exc}", now)
             return False
-        self._last_write = now
-        self.publish_ok = True
-        self.publish_error = ""
+        self.diag_write.note(True, "", now)
         return True
 
-    def note_state_write(self, ok: bool, error: str = "") -> None:
-        self.publish_ok = ok
-        self.publish_error = error if not ok else ""
+    def note_state_write(self, ok: bool, error: str = "", now: Optional[float] = None) -> None:
+        """Record the result of writing parking_state.json. Touches nothing else."""
+        self.state_write.note(ok, error, now)

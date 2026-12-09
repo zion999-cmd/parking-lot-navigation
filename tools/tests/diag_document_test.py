@@ -135,6 +135,9 @@ def main() -> int:
 
     # -- readers -----------------------------------------------------------
     rfid = docs["normal"]["rfid"]
+    check(rfid["current"] == "ok", "the reader's current state is its own field", rfid)
+    check(rfid.get("stale_after_ms", 0) > 0,
+          "the staleness threshold is reported, so it can be checked", rfid)
     check(rfid["last_round_ok"] is True, "the rfid round outcome is current", rfid)
     check("history" in rfid, "cumulative counters are labelled history")
     check(rfid["tags"] == 1, "a present tag is reported as a count")
@@ -142,6 +145,20 @@ def main() -> int:
     check(mag["ok_channels"] == 4 and mag["failing_channels"] == 0,
           "mag reports per-channel health", mag)
     check("history" in mag, "mag counters are labelled history")
+
+    # -- per-channel magnetometer -----------------------------------------
+    mag = docs["normal"]["mag"]
+    detail = mag.get("channels_detail")
+    check(isinstance(detail, list) and len(detail) == 4,
+          "each magnetometer channel is reported separately", detail)
+    if isinstance(detail, list) and detail:
+        for channel in detail:
+            for key in ("channel", "state", "ok", "reads", "errors", "last_ok_age_ms"):
+                check(key in channel, f"channel entry carries {key}", channel)
+        check(all(c["state"] in ("ok", "stale", "failing", "never") for c in detail),
+              "channel states are the firmware's own vocabulary",
+              [c["state"] for c in detail])
+    check("stale_channels" in mag, "the aggregate counts stale channels too")
 
     # -- gate --------------------------------------------------------------
     gate = docs["normal"]["gate"]

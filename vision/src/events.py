@@ -62,19 +62,25 @@ WATCHED = {
     "video": ("frames", "stalled"),
     "video_link": ("connected", "reconnecting"),
     "publish": ("ok", "failed"),
-    "led_fetch": ("ok", "failed"),
-    "led_mode": ("business", "dark"),
-    "board_link": ("reachable", "unreachable"),
-    "beacon": ("heard", "silent"),
-    "rfid": ("ok", "error"),
-    "mag": ("ok", "error"),
+    # The LED fetch is reported per stage now, so one "ok/failed" is not enough: a strip
+    # that cannot reach the PC, one that gets a bad document and one that is disabled are
+    # three different faults, and collapsing them into "dark" loses the diagnosis.
+    "led_fetch": ("ok", "http", "json", "spots", "stale", "disabled"),
+    "led_mode": ("business", "dark-unknown", "dark-stale", "disabled"),
+    "led_route": ("ok", "failed", "not-fetched"),
+    "board_link": ("reachable", "unreachable", "invalid"),
+    "beacon": ("heard", "silent", "fallback"),
+    "server_host": ("",),          # any value; the healthy end is the first one recorded
+    "rfid": ("ok", "no-tag", "stale", "error", "no-data"),
+    "mag": ("ok", "degraded", "stale", "error"),
 }
 
 # Which observer owns which sources. Not enforced at runtime - it is documentation that the
 # split in the files matches the split in reality, and a test asserts the two agree.
 OWNERS = {
     "events.json": ("video", "video_link", "publish"),
-    "events_board.json": ("led_fetch", "led_mode", "board_link", "beacon", "rfid", "mag"),
+    "events_board.json": ("led_fetch", "led_mode", "led_route", "board_link", "beacon",
+                          "server_host", "rfid", "mag"),
 }
 
 
@@ -279,13 +285,17 @@ class MergedEvents:
 
 
 def classify_transition(source: str, value: str) -> str:
-    """Whether this value is the healthy end of its pair, for the page's summary line."""
-    pair = WATCHED.get(source)
-    if not pair:
+    """Whether this value is the healthy end of its set, for the page's summary line.
+
+    The healthy end is always the first entry. States are no longer pairs: LED has six
+    fetch stages and four output modes, and a reader that had to guess which of two it meant
+    would be worse than no classification at all.
+    """
+    states = WATCHED.get(source)
+    if states is None:
         return "unknown"
-    healthy = pair[0]
-    if value == healthy:
+    if states and value == states[0]:
         return "healthy"
-    if value in pair:
+    if value in states:
         return "degraded"
     return "other"

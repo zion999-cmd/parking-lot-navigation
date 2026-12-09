@@ -57,8 +57,10 @@
   "analysis": {"iterations": 15250, "new_frames": 15200, "cached_frames": 50,
                "frames_analyzed": 15200, "last_analyzed_age_s": 0.3,
                "last_new_frame_age_s": 0.3, "analyze_fps": 26.9, "loop_fps": 27.0},
-  "publish":  {"ok": true, "error": "", "last_write_at": 1796800000,
-               "write_failures": 0, "last_write_age_s": 0.1}
+  "publish":            {"ok": true, "error": "", "attempts": 900, "failures": 0,
+                         "last_success_at": 1796800000, "last_success_age_s": 0.1},
+  "diagnostics_write":  {"ok": true, "error": "", "attempts": 900, "failures": 0,
+                         "last_success_at": 1796800000, "last_success_age_s": 0.1}
 }
 ```
 
@@ -74,7 +76,12 @@
 - **`analysis` 有三个计数**：`iterations`（主循环跑了多少圈）、`new_frames`（真正拿到新帧）、
   `cached_frames`（拿不到新帧、重算上一张）。**只有 `new_frames` 推进 `last_analyzed_at`**：
   一个在原地空转的循环不是"在分析"。
-- **"从未发生"一律是 `null`**：`last_frame_age_s`、`connected_for_s`、`last_reconnect_ok`、`last_write_age_s`。
+- **"从未发生"一律是 `null`**：`last_frame_age_s`、`connected_for_s`、`last_reconnect_ok`、`last_success_age_s`。
+- **`publish` 与 `diagnostics_write` 是两件事**：前者是 `parking_state.json`（业务契约）的写入结果，
+  后者是 `runtime_diag.json`（诊断）的写入结果。第一版共用一个 `publish_ok`，于是"诊断文件写成功"
+  把"业务文件写失败"覆盖掉了——页面报告发布健康，而导航页读的是过期文件。
+  两者都有 `ok / attempts / failures / last_success_age_s`，且 **`ok` 初值是 `null`**（未尝试 ≠ 成功）。
+- **首帧到达前也会发布**：`connected, 但还没有帧` 正是最需要知道的事实。
 
 ### 2.2 `out/events.json` —— 状态转换（`p0015.events/1`）
 
@@ -119,11 +126,22 @@
  "gate":    {"state":"open","switch":{"level":true,"debounced":true},"hold_age_ms":4500,
              "servo_us":1900,"arm_position":{"commanded_us":1900,"confirmed":false,
                                             "certainty":"inferred"}},
- "rfid":    {"state":"tag-present","last_round":"ok","last_round_ok":true,
+ "rfid":    {"state":"tag-present","current":"ok","stale_after_ms":1600,
+             "last_round":"ok","last_round_ok":true,
              "last_round_age_ms":240,"tags":1,"history":{"polls":8123,"errors":2}},
- "mag":     {"state":"ok","channels":4,"ok_channels":4,"failing_channels":0,
-             "last_ok_age_ms":180,"history":{"reads":90012,"errors":3}}}
+ "mag":     {"state":"ok","channels":4,"ok_channels":4,"stale_channels":0,
+             "failing_channels":0,"last_ok_age_ms":180,
+             "channels_detail":[
+               {"channel":0,"state":"ok","ok":true,"reads":22000,"errors":0,"last_ok_age_ms":150},
+               {"channel":1,"state":"stale","ok":false,"reads":21003,"errors":0,"last_ok_age_ms":4200}],
+             "history":{"reads":90012,"errors":3}}}
 ```
+
+**读者的"当前"与"历史"必须分开**：`rfid.current` 是 `ok/stale/error/never`，
+`stale_after_ms` 把判据也报出来（三个轮询周期 + 1 秒，来自 `CONFIG_RFID_POLL_MS`）；
+累计 `history` 只是历史。轮询停了就报 `stale`，**不会长期顶着 `no-tag`**——
+"读写器停了"和"场地里没有标签"是两件事。地磁同理，只是粒度是逐通道：
+一个通道坏了不该被另外三个健康通道盖住，全部过期也不该报 `ok`。
 
 **"未测量"与"测得为零"必须不同**：能缺的字段一律 `null` + `certainty: "unknown"` + `reason`；
 `pipeline` 里的阶段用 `"not-reached"` 表示前一步就失败了，**不等于** `"failed"`。
@@ -196,16 +214,26 @@ HTTP 200 加任意 JSON 不是诊断。文档必须带 `schema: p0015.diag/1`、
 
 | 谁 | 频率 | 为什么 |
 |---|---|---|
+**后台采集线程（`BoardPoller.start()`）** | 0.5 秒一拍，实际请求受 1 秒预算限制 | 见下 |
+浏览器读诊断 | **0 次额外请求**（只读快照） | 页面刷新不能消耗采集预算 |
 `main.py` 写 runtime_diag | ≤ 2 次/秒 | 与状态文档同一套节流思路 |
 `main.py` 写 events | 只在转换时 | 稳态下不写 |
 `GET /api/diag`（PC 聚合） | 页面 2 秒一次 | 与文档能变化的速率一致 |
 板子 `GET /api/diag` | **≤ 1 次/秒，且缓存共享** | 板子只有一个帧队列；页面开着手机不能变成负载 |
 `POST /api/bench` | 页面**从不**调用 | 它固定占用相机 20 秒 |
 
-`BoardPoller` 的缓存是单飞的：锁**罩住整个请求**，第二个调用者等第一个拿回结果再复用，
-所以"每秒最多一次"在两个手机同时打开页面时依然成立。**成功和失败共用同一个预算**——
-失败后立刻重试会把一台死板子变成请求风暴。预算用 `time.monotonic()`：它是限速，不是时间戳，
-不能被系统对时拨走。
+**采集是服务的一部分，不是请求的一部分。** 第一版只在有 HTTP 请求时去问板子，于是"历史"只存在于
+有人看着的时候：凌晨两点的故障不留痕迹，事后再打开页面看到的是一个从未出过问题的系统。
+现在 `serve()` 启动时 `BoardPoller.start()` 起一个守护线程，按自己的节拍采集；
+HTTP 读者走 `peek()`，**只读快照、不发请求**。服务关闭时 `server_close()` 会先 `stop()` 采集线程。
+
+`BoardPoller` 的缓存是单飞的：锁**罩住整个请求与地址解析**，第二个调用者等第一个拿回结果再复用，
+所以"每秒最多一次"在两个手机同时打开页面时依然成立。地址解析也放进同一把锁——否则一次地址切换
+可能落在请求中间，把旧设备的文档记成新设备的读数。**成功和失败共用同一个预算**；
+预算用 `time.monotonic()`：它是限速，不是时间戳，不能被系统对时拨走。
+
+地址：显式传入的地址固定；否则每次重新解析（`run/camera.txt` 这一套既有发现机制），
+地址一变就丢弃缓存。
 
 **地址每次请求重新解析**（复用 `run/camera.txt` 这一套既有发现机制），
 地址一变就丢弃缓存：新设备不能继承旧设备的观测。
@@ -264,6 +292,14 @@ RMT 从未发送 ≠ 发送成功 | 同上 | ✅ |
 LED 逐阶段 | `tools/tests/led_diag_state_test.c`：HTTP 失败 → json `not-reached`；JSON 失败 → spots `not-reached`；json 失败不改 http 的成功时间；RMT 失败不被成功覆盖；全 UNKNOWN + 目标黄灯 → `business` | ✅ 40 项 |
 年龄反例 | 缺失/空串/非数字/0/负数/未来/布尔/列表/字典 → 全部 `None` | ✅ |
 
+**后台采集（本轮新增）**
+
+| 场景 | 证据 | 结果 |
+|---|---|---|
+不访问任何页面/接口 | 采集线程 2.5 秒内发出请求并写出 `events_board.json` | ✅ |
+读者不增加请求 | 5 次 `/api/diag` 前后 `board.requests` 差值 0 | ✅ |
+服务关闭 | `server_close()` 后 `poller.running == False`，之后 1.2 秒内无新请求 | ✅ |
+
 ### 6.3 真实 HTTP 集成（本机 socket，真实服务器）
 
 | 场景 | 结果 |
@@ -288,9 +324,9 @@ LED 逐阶段 | `tools/tests/led_diag_state_test.c`：HTTP 失败 → json `not-
 
 | 项目 | 状态 |
 |---|---|
-固件 0.2.88 编译 | ✅ `0x15be90` 字节，应用分区剩余 65% |
-固件 0.2.88 发布到 OTA 服务器 | ✅ `sha256 9fd8dc57d12b19c52b9e7be309343b1696f1cf87c9b1acb2ae9e311a45e47ee6` |
-固件 0.2.88 刷入板子 | ❌ **HARDWARE BLOCKED** —— 板子不可达（`ping` 100% 丢包，ARP `incomplete`）|
+固件 0.2.89 编译 | ✅ `0x15c240` 字节，应用分区剩余 65% |
+固件 0.2.89 发布到 OTA 服务器 | ✅ `sha256 37a5148cc57476b3f248604578f3f217577eca1359eaaf6c85d2b5ee8bc25b15` |
+固件 0.2.89 刷入板子 | ❌ **HARDWARE BLOCKED** —— 板子不可达（`ping` 100% 丢包，ARP `incomplete`）|
 板子 `/api/diag`、`/api/camera-diag` 真实 200 | ❌ 同上，**未验证** |
 ESP32 内存占用前后对比 | ❌ 需要板子串口 |
 LED 两条全黑链路哪条成立 | ❌ 需要串口 `led=` 与 PC `reason` 时间对齐 |
@@ -369,6 +405,27 @@ LED 两条全黑链路哪条成立 | ❌ 仍未证实 | 需要串口 `led=` 与 
 20 | 板子文档有 JSON 语法错误却通过测试 | 新增 `diag_document_test.py` 做 `json.loads` | 该文件本身（旧实现必失败）|
 21 | 页面把历史/累计/未知当当前正常 | `isCurrent()` 门禁；`historical`/`stale`/`invalid` 独立徽标；传导链只用 `observed` | 页面断言 + CDP 检查 |
 22 | P0014 调查报告 §6 把路径 A 写成已证实 | 已改写为"仍未证实，需串口证据"（`git diff` 可见） | 人工复核 |
+
+### 第二轮（最终接线收口）
+
+| # | 缺陷 | 整改 | 会失败的测试 |
+|---|---|---|---|
+23 | 板子诊断只由 HTTP 请求驱动，没人看就没有历史 | `BoardPoller.start()` 在 `serve()` 里起守护线程；读者用 `peek()`，零请求 | `test_the_collector_runs_with_no_client_at_all`、`test_reading_the_diagnostics_adds_no_board_request` |
+24 | 采集线程不随服务结束 | `server_close()` 先 `poller.stop()` 再关闭 | `test_the_collector_stops_with_the_server` |
+25 | 地址解析在锁外，切换可能与请求交错 | 解析放进锁内，`_requested_host` 与当前地址不符即丢弃 | `test_the_address_changes_while_the_server_is_running` |
+26 | `_observation()` 读已删除的 `led.last_fetch`，LED 事件永远不产生 | 读 `led.pipeline` 四阶段，取第一个失败阶段 | `test_the_led_fetch_event_names_the_stage_that_failed` |
+27 | LED 输出模式被压缩成统一的 "dark" | `WATCHED["led_mode"]` 保存四个模式 | `test_the_led_mode_states_stay_distinguishable` |
+28 | Beacon 事件只看 `count` 非零，历史包也算"在用" | 按板子**实际生效的 server.source** 判定 heard/fallback/silent | `test_the_beacon_event_follows_the_effective_address_not_the_count` |
+29 | 板子无回答时仍会尝试生成 LED/Beacon 事件（可能造出假恢复） | 观测为空时只记 `board_link` | `test_an_unreachable_board_produces_no_led_or_beacon_events` |
+30 | 地磁逐通道数据算了但没进文档 | `mag_ch[]` 进 snapshot、JSON、页面表格 | `diag_document_test.py`（channels_detail 6 字段 × 4） |
+31 | 地磁聚合漏掉 `stale`，全过期时报 `ok` | 逐通道计数 ok/stale/failing，全过期报 `stale` | 同上（`stale_channels`） |
+32 | RFID 轮询停了仍长期报 `no-tag` | `current = ok/stale/error/never`，阈值来自轮询周期 | `diag_document_test.py`（`current` + `stale_after_ms`） |
+33 | 诊断文件写成功覆盖了业务文件写失败 | `_WriteRecord` 两条独立记录 | `test_a_successful_diagnostic_write_does_not_clear_a_business_write_failure` |
+34 | 未尝试写入就报成功 | `ok` 初值为 `None` | `test_an_untried_write_is_not_reported_as_success` |
+35 | 诊断写失败时每帧重试 | 节流在尝试前扣掉 | `test_a_failed_diagnostic_write_is_throttled_too` |
+36 | 首帧到达前不发布诊断 | `frame is None` 分支也写 | `test_the_runtime_document_exists_before_the_first_frame` |
+37 | `_age()` 接受 NaN/Infinity | `math.isfinite` 门禁 | `test_age_rejects_non_finite_values` |
+38 | 测试用手写 JSON 驱动消费者，与被测契约脱节 | 测试现场编译固件格式化器生成文档 | `test_diagnostics_truth.py` 的模块级 fixture |
 
 ## 11. 现场操作（Owner 需要做的）
 

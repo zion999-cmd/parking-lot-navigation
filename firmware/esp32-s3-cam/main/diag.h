@@ -117,16 +117,30 @@ typedef struct {
      */
     const char *rfid_state;         /* tag-present / no-tag / error / no-data / absent */
     const char *rfid_last_round;    /* ok / timeout / select / never */
+    const char *rfid_current;       /* ok / stale / error / never */
     int rfid_last_round_ok;         /* -1 never, 0 failed, 1 ok */
     int64_t rfid_last_round_age_ms;
+    int64_t rfid_stale_after_ms;    /* the threshold in use, so it can be stated */
     int rfid_tags;
     uint32_t rfid_polls;            /* history */
     uint32_t rfid_errors;
 
-    const char *mag_state;          /* ok / degraded / error / absent */
+    const char *mag_state;          /* ok / degraded / stale / error / absent */
     int mag_channels;
-    /* Per channel: one dead sensor of four is a different problem from four dead ones. */
+    /*
+     * Per channel, because it is the actual unit of "works": one dead sensor of four is a
+     * different problem from four dead ones, and the aggregate hid it.
+     */
+    struct {
+        int channel;
+        const char *state;          /* ok / stale / failing / never */
+        int ok;
+        uint32_t reads;
+        uint32_t errors;
+        int64_t last_ok_age_ms;     /* -1 = never */
+    } mag_ch[8];
     int mag_ok_channels;
+    int mag_stale_channels;
     int mag_failing_channels;
     int64_t mag_last_ok_age_ms;     /* the freshest channel's last success, -1 = never */
     uint32_t mag_reads;             /* history */

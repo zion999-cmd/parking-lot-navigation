@@ -926,50 +926,111 @@ def _load_mapping():
     return mapping
 
 
+def build_diag_sources(server, board_host: str = "", runtime_path: str = None,
+                       events_path: str = None, board_events_path: str = None) -> dict:
+    """Create the poller, its recorder and the read-only event view, and start collecting.
+
+    Building and starting are one step because a poller that exists but is not collecting is
+    a trap: readers would see an empty board section and nothing would ever fill it. The
+    collector starts here, at service start, so the history exists whether or not anyone ever
+    opens the page.
+    """
+    handler = server.RequestHandlerClass if hasattr(server, "RequestHandlerClass") else None
+    events_file = events_path or getattr(handler, "events_path", None) or EVENTS_PATH
+    board_file = board_events_path or getattr(handler, "board_events_path", None) \
+        or BOARD_EVENTS_PATH
+    recorder = events_module.EventLog(board_file)
+    # An explicitly supplied address is fixed; otherwise re-resolve from discovery on every
+    # look, because the address comes from DHCP and a cached one is a console pointed at a
+    # host nobody is on.
+    fixed = (board_host or "").rstrip("/")
+    poller = diagnostics.BoardPoller(
+        fixed or _board_address(),
+        resolve=None if fixed else _board_address,
+        observer=lambda observation: observe_board(server, observation),
+    )
+    sources = {
+        "board": poller,
+        "events": events_module.MergedEvents([events_file, board_file]),
+        "recorder": recorder,
+    }
+    server.diag_sources = sources
+    poller.start()
+    return sources
+
+
 def observe_board(server, observation: dict) -> None:
     """Record what a board poll learned, as transitions, into this server's own log.
 
     A module-level function rather than a handler method because the observer outlives any
-    single request: it is a callback the poller holds for the life of the server, and a bound
-    method of a handler instance would be bound to an object that no longer exists.
+    single request: it is a callback the poller holds for the life of the server.
 
-    The server is the only component that talks to the board, so it is the only one that can
-    say whether the board is reachable, whether its LED fetch succeeded, and whether the
-    Beacon count moved. Recording it here - not in the page - is what makes an outage that
-    happened while the tab was closed still visible afterwards.
+    Two rules, both learned the hard way:
+
+    * **Only a real observation may be recorded.** When the board did not answer there is
+      nothing to say about its LED, its beacon or its readers - and in particular nothing
+      that could look like a recovery. An unreachable board produces one event, not seven.
+    * **The states are the firmware's own states.** The LED fetch is reported by the stage
+      that failed (http / json / spots / stale), not as a generic "failed", because those
+      four have four different fixes. The same for the output mode.
     """
     sources = getattr(server, "diag_sources", None) or {}
     recorder = sources.get("recorder")
     if recorder is None:
         return
+
     written = []
-    written += recorder.note_many([(
-        "board_link",
-        "reachable" if observation.get("ok") else "unreachable",
-        observation.get("invalid") or observation.get("error") or "",
-    )])
-    if observation.get("ok"):
+    if not observation.get("ok"):
+        invalid = observation.get("invalid")
+        written += recorder.note_many([(
+            "board_link",
+            "invalid" if invalid else "unreachable",
+            invalid or observation.get("error") or "",
+        )])
+    else:
+        written += recorder.note_many([("board_link", "reachable", "")])
+
         fetch = observation.get("led_fetch")
-        if fetch:
+        if fetch and fetch != "unknown":
             written += recorder.note_many([(
-                "led_fetch",
-                "ok" if fetch == "ok" else "failed",
-                "" if fetch == "ok" else f"led fetch stage: {fetch}",
+                "led_fetch", fetch,
+                "" if fetch == "ok" else f"the state document failed at the {fetch} stage",
+            )])
+        route = observation.get("led_route")
+        if route:
+            written += recorder.note_many([(
+                "led_route", route,
+                "" if route == "ok" else "the route document was not usable",
             )])
         mode = observation.get("led_mode")
         if mode:
             written += recorder.note_many([(
-                "led_mode",
-                "business" if mode == "business" else "dark",
-                "" if mode == "business" else f"led mode: {mode}",
+                "led_mode", mode,
+                "" if mode == "business" else f"output mode: {mode}",
             )])
-        count = observation.get("beacon_count")
-        if count is not None:
+        beacon = observation.get("beacon")
+        if beacon:
             written += recorder.note_many([(
-                "beacon",
-                "heard" if count else "silent",
-                "" if count else "the board has never received a beacon",
+                "beacon", beacon,
+                "" if beacon == "heard" else
+                ("board fell back to its compiled-in server address"
+                 if beacon == "fallback" else "no beacon is in use"),
             )])
+        host = observation.get("server_host")
+        if host:
+            written += recorder.note_many([(
+                "server_host", host, "the board's effective server address changed",
+            )])
+        # RFID and the magnetometers are reported by the board's own states, which already
+        # keep "no tag" apart from "reader stopped".
+        document = observation.get("document") or {}
+        rfid = (document.get("rfid") or {}).get("state")
+        if rfid:
+            written += recorder.note_many([("rfid", rfid, "")])
+        mag = (document.get("mag") or {}).get("state")
+        if mag:
+            written += recorder.note_many([("mag", mag, "")])
+
     for event in written:
         sys.stderr.write("  event %s: %s -> %s%s\n" % (
             event["source"], event["from"], event["to"],
@@ -1089,34 +1150,20 @@ class Handler(SimpleHTTPRequestHandler):
         )
 
     def _diag_sources(self) -> dict:
-        """One poller and one read-only event view, per server, shared by every request.
-
-        Created under a lock: two requests arriving together used to be able to build two
-        pollers, which defeats the single-flight budget entirely - each would have its own
-        "last request" and the board would be asked twice.
-
-        The event view is read-only and reads the files on every request. The server is not
-        an event owner (see events.OWNERS); it merges what the owners wrote, so events that
-        happen after startup are visible instead of the snapshot taken at boot.
-        """
+        """The server's diagnostics sources. Created once, by serve(), under a lock."""
         lock = getattr(self.server, "diag_lock", None)
         if lock is None:
             lock = threading.Lock()
             self.server.diag_lock = lock
         with lock:
             if getattr(self.server, "diag_sources", None) is None:
-                board_events = self.board_events_path
-                recorder = events_module.EventLog(board_events)
-                poller = diagnostics.BoardPoller(
-                    _board_address(),
-                    resolve=_board_address,
-                    observer=lambda observation: observe_board(self.server, observation),
-                )
-                self.server.diag_sources = {
-                    "board": poller,
-                    "events": events_module.MergedEvents([self.events_path, board_events]),
-                    "recorder": recorder,
-                }
+                # Only reachable if something built the server without serve(); pass the
+                # handler's own paths rather than falling back to the module defaults, which
+                # would point at the real out/ directory in a test.
+                self.server.diag_sources = build_diag_sources(
+                    self.server, runtime_path=self.runtime_path,
+                    events_path=self.events_path,
+                    board_events_path=self.board_events_path)
             return self.server.diag_sources
 
     def _overview(self) -> None:
@@ -1287,7 +1334,8 @@ def start_lifecycle(state_path: str, route_path: str, period: float = 0.5):
 def serve(port: int = 8010, root: str = ROOT, map_path: str = None,
           state_path: str = None, route_path: str = None,
           host: str = "127.0.0.1", runtime_path: str = None,
-          events_path: str = None, board_events_path: str = None) -> ThreadingHTTPServer:
+          events_path: str = None, board_events_path: str = None,
+          board_host: str = "") -> ThreadingHTTPServer:
     """Build the server without starting it, so a test can drive it on a random port."""
     handler = type("BoundHandler", (Handler,), {
         "map_path": map_path or Handler.map_path,
@@ -1297,8 +1345,25 @@ def serve(port: int = 8010, root: str = ROOT, map_path: str = None,
         "events_path": events_path or Handler.events_path,
         "board_events_path": board_events_path or Handler.board_events_path,
     })
-    return ThreadingHTTPServer((host, port),
-                               lambda *a, **kw: handler(*a, directory=root, **kw))
+    server = ThreadingHTTPServer((host, port),
+                                 lambda *a, **kw: handler(*a, directory=root, **kw))
+
+    # Diagnostics are part of the service, not of a request: build and start them here, so
+    # the board is being observed before the first client arrives and after the last leaves.
+    build_diag_sources(server, runtime_path=runtime_path, events_path=events_path,
+                       board_events_path=board_events_path, **{"board_host": board_host})
+
+    close = server.server_close
+
+    def close_and_stop():
+        sources = getattr(server, "diag_sources", None) or {}
+        poller = sources.get("board")
+        if poller is not None:
+            poller.stop()
+        close()
+
+    server.server_close = close_and_stop
+    return server
 
 
 def main() -> int:

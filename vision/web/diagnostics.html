@@ -98,6 +98,7 @@
 
 <h2>8 · RFID 与地磁</h2>
 <div id="readers" class="grid"></div>
+<div id="readersDetail" class="small" style="margin-top:8px"></div>
 
 <h2>9 · Beacon 发现</h2>
 <div id="beacon" class="grid"></div>
@@ -354,7 +355,12 @@ function renderPublish() {
       ? `${p.route_ok ? '<span class="ok">有路线</span>' : '<span class="warn">被拒绝/无目标</span>'}`
         + `${p.route_target ? ` · 目标 <code>${esc(p.route_target)}</code>` : ""}`
       : '<span class="warn">未生成</span>'],
-    ["最近一次写入", write + (p["historical"] ? ' <span class="pill historical">历史</span>' : "")],
+    ["业务文档写入", write + (p["historical"] ? ' <span class="pill historical">历史</span>' : "")],
+    ["诊断文档写入", p.diagnostics_write_ok === true ? '<span class="ok">成功</span>'
+      : p.diagnostics_write_ok === false
+        ? `<span class="bad">失败（${esc(p.diagnostics_write_failures)} 次）</span>`
+        : '<span class="unk">尚未尝试</span>'
+      + `<span class="dim small"> · ${age(p.diagnostics_write_age_s)}</span>`],
     ["车位文档是否当前", p.state_document_current ? '<span class="ok">是</span>'
       : '<span class="warn">否（历史数据，不参与传导链）</span>'],
     ["写入失败次数", `${esc(p.write_failures == null ? "—" : p.write_failures)}`],
@@ -473,8 +479,9 @@ function renderGate() {
 const RFID_LABEL = {
   "tag-present": ["有标签", "ok"], "no-tag": ["无标签（读写器正常）", "dim"],
   "error": ["读取失败", "bad"], "no-data": ["未开始采集", "unk"],
-  "absent": ["未安装", "unk"],
+  "stale": ["轮询已停止", "warn"], "absent": ["未安装", "unk"],
 };
+const MAG_CH_LABEL = { ok: "正常", stale: "过期", failing: "异常", never: "从未读通" };
 const MAG_LABEL = {
   "ok": ["全部通道正常", "ok"], "degraded": ["部分通道异常", "warn"],
   "error": ["全部通道异常", "bad"], "absent": ["未安装", "unk"],
@@ -484,7 +491,8 @@ function renderReaders() {
   const b = section("board");
   if (!b || b.certainty !== "observed") {
     $("readers").innerHTML = unknownCard("RFID / 地磁", b && b.certainty === "stale"
-      ? "板子的回答已过期" : "板子不可达");
+      ? "板子的回答已过期，当前状态未知" : "板子不可达，当前状态未知");
+    $("readersDetail").innerHTML = "";
     return;
   }
   const r = b.data.rfid || {};
@@ -498,14 +506,30 @@ function renderReaders() {
   $("readers").innerHTML = [
     card("RFID", `<span class="${rfidLabel[1]}">${rfidLabel[0]}</span>`,
       `${rfidRound} · ${age(r.last_round_age_ms == null ? null : r.last_round_age_ms / 1000)}`
-      + `<br>标签 ${esc(r.tags == null ? "—" : r.tags)} 个 · `
-      + `<span class="dim">历史：${esc((r.history || {}).polls)} 轮 / ${esc((r.history || {}).errors)} 错</span>`),
+      + `<br>标签 ${esc(r.tags == null ? "—" : r.tags)} 个`
+      + (r.stale_after_ms ? ` · 超过 ${(r.stale_after_ms / 1000).toFixed(1)} 秒未轮询即判为已停止` : "")
+      + `<br><span class="dim">历史：${esc((r.history || {}).polls)} 轮 / ${esc((r.history || {}).errors)} 错</span>`),
     card("地磁", `<span class="${magLabel[1]}">${magLabel[0]}</span>`,
-      `${esc(m.channels == null ? "—" : m.channels)} 通道 · 正常 ${esc(m.ok_channels == null ? "—" : m.ok_channels)} · `
-      + `异常 ${esc(m.failing_channels == null ? "—" : m.failing_channels)}`
-      + `<br>最近有效 ${age(m.last_ok_age_ms == null ? null : m.last_ok_age_ms / 1000)} · `
-      + `<span class="dim">历史：${esc((m.history || {}).reads)} 读 / ${esc((m.history || {}).errors)} 错</span>`),
+      `${esc(m.channels == null ? "—" : m.channels)} 通道 · 正常 ${esc(m.ok_channels == null ? "—" : m.ok_channels)}`
+      + ` · 过期 ${esc(m.stale_channels == null ? "—" : m.stale_channels)}`
+      + ` · 异常 ${esc(m.failing_channels == null ? "—" : m.failing_channels)}`
+      + `<br><span class="dim">历史：${esc((m.history || {}).reads)} 读 / ${esc((m.history || {}).errors)} 错</span>`),
   ].join("");
+
+  /* Per channel: the aggregate hid a single dead sensor behind three healthy ones, and hid
+     a strip of stale ones behind an "ok" that counted neither. */
+  const channels = m.channels_detail || [];
+  $("readersDetail").innerHTML = channels.length ? `<table class="events">
+    <tr><th style="width:14%">通道</th><th style="width:20%">状态</th>
+        <th style="width:24%">最近有效</th><th>历史（读 / 错）</th></tr>`
+    + channels.map(c => {
+        const label = MAG_CH_LABEL[c.state] || ["未知", "unk"];
+        const cls = c.state === "ok" ? "ok" : (c.state === "stale" ? "warn" : "bad");
+        return `<tr><td class="t">CH ${esc(c.channel)}</td>
+          <td class="${cls}">${esc(label)}</td>
+          <td>${age(c.last_ok_age_ms == null ? null : c.last_ok_age_ms / 1000)}</td>
+          <td class="dim">${esc(c.reads)} / ${esc(c.errors)}</td></tr>`;
+    }).join("") + `</table>` : "";
 }
 
 /* ---- 9 beacon ----------------------------------------------------------- */

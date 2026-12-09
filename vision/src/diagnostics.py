@@ -50,6 +50,7 @@ Six certainty values are used, because there are six different things to say:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -65,6 +66,7 @@ BOARD_SCHEMA = "p0015.diag/1"
 RUNTIME_STALE_S = 5.0          # runtime_diag.json older than this is not current
 STATE_STALE_S = 5.0            # parking_state.json older than this is not current
 BOARD_BUDGET_S = 1.0           # at most one board request per second, success or failure
+BOARD_COLLECT_S = 0.5          # background beat; the budget above still governs requests
 BOARD_DATA_STALE_S = 3.0       # an answer older than this is no longer called current
 
 # The keys this module actually reads out of the board's document. A response missing any of
@@ -137,6 +139,8 @@ class BoardPoller:
         self._requests = 0
         self._budget_skips = 0
         self.address_changes = 0
+        self._stop = threading.Event()
+        self._task: Optional[threading.Thread] = None
 
     # -- address lifecycle --------------------------------------------------
 
@@ -158,6 +162,63 @@ class BoardPoller:
                 self._host = fresh
         return self._host
 
+    # -- background collection ---------------------------------------------
+
+    def start(self, period: float = BOARD_COLLECT_S) -> None:
+        """Poll the board on our own beat, with or without any client.
+
+        The first version fetched only when an HTTP request arrived, which meant the history
+        only existed for as long as somebody was looking: an outage at 2 a.m. left no trace,
+        and opening the page afterwards showed a system that had never had one. Events are
+        supposed to survive the browser being closed, so the collector has to be part of the
+        service lifetime, not of a request.
+        """
+        if self._task is not None and self._task.is_alive():
+            return
+        self._stop.clear()
+        self._task = threading.Thread(target=self._collect, args=(period,),
+                                      name="board-collector", daemon=True)
+        self._task.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Stop the collector and wait for it. Safe to call more than once."""
+        self._stop.set()
+        task = self._task
+        self._task = None
+        if task is not None and task.is_alive():
+            task.join(timeout=timeout)
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and self._task.is_alive()
+
+    def _collect(self, period: float) -> None:
+        while not self._stop.wait(0):
+            self.snapshot()                 # budgeted; failures included
+            if self._stop.wait(max(period, 0.05)):
+                return
+
+    def peek(self, now: Optional[float] = None) -> dict:
+        """Describe the current cache without asking the board.
+
+        This is what a reader gets. It must never add a request: the collector owns the
+        budget, and a page left open on a phone must not be able to spend it.
+        """
+        now = now if now is not None else time.time()
+        host = self.host
+        if not host:
+            return self._unknown("no board address is known")
+        with self._lock:
+            if self._document is not None and self._requested_host != host:
+                # The address moved while we were holding readings from the old device.
+                self._document = None
+                self._requested_host = ""
+            if not self.running and self._last_attempt == 0.0:
+                # No collector and never tried: say so, rather than pretending the silence
+                # is a healthy board that happens to have no data.
+                return self._unknown("the background collector has not run yet")
+            return self._describe(now)
+
     def set_host(self, host: str) -> None:
         host = (host or "").rstrip("/")
         if host != self._host:
@@ -168,19 +229,23 @@ class BoardPoller:
     # -- the request --------------------------------------------------------
 
     def snapshot(self, now: Optional[float] = None) -> dict:
-        """The board section. Never raises; every outcome is a documented state."""
+        """Ask the board if the budget allows. Never raises; every outcome is a state."""
         now = now if now is not None else time.time()
-        host = self.host
-        if not host:
-            return self._unknown("no board address is known")
 
         with self._lock:                             # single flight: the second caller waits
+            # Resolved inside the lock: an address change must not land in the middle of a
+            # fetch, or a document from the old device gets stored as the new one's reading.
+            host = self.host
+            if not host:
+                return self._unknown("no board address is known")
+
             if self._document is not None and self._requested_host == host:
                 age = now - self._fetched_at
                 if age < BOARD_BUDGET_S:
                     return self._describe(now)
             elif self._document is not None and self._requested_host != host:
                 self._document = None
+                self._requested_host = ""
 
             if _monotonic() - self._last_attempt < BOARD_BUDGET_S:
                 # Budget spent. Answer with what we have - which is the previous state, and
@@ -232,18 +297,65 @@ class BoardPoller:
                 pass
 
     def _observation(self, host: str, document, error: str, invalid: str) -> dict:
-        """What was just learned, in the shape the event log wants."""
-        led = (document or {}).get("led") or {}
-        beacon = (document or {}).get("beacon") or {}
+        """What was just learned, in the shape the event log wants.
+
+        Reads the *current* firmware contract. The first version read `led.last_fetch`, a
+        field the LED section no longer has - it was replaced by a per-stage pipeline when
+        the fetch and the parse were separated - so every observation carried None and no
+        LED event was ever recorded. A consumer that reads a field nobody writes is silent,
+        which looks exactly like "nothing ever goes wrong".
+        """
+        if document is None:
+            # Nothing was observed, so nothing may be reported. An absent observation must
+            # not become "recovered".
+            return {"host": host, "ok": False, "error": error, "invalid": invalid,
+                    "led_fetch": None, "led_mode": None, "led_route": None,
+                    "beacon": None, "server_host": None, "document": None}
+
+        led = document.get("led") or {}
+        pipeline = led.get("pipeline") or {}
+        route = led.get("route") or {}
+        beacon = document.get("beacon") or {}
+        server = document.get("server") or {}
+
+        # The first stage that did not succeed names the fault, in pipeline order.
+        fetch = "ok"
+        for stage in ("http", "json", "spots", "fresh"):
+            value = pipeline.get(stage)
+            if value is None:
+                fetch = "unknown"
+                break
+            if value == "not-reached":
+                break                     # an earlier stage already answered
+            if value == "failed":
+                fetch = stage
+                break
+
+        route_state = "not-fetched"
+        if route.get("http") == "ok" and route.get("parsed") == "ok":
+            route_state = "ok"
+        elif route.get("http") == "failed" or route.get("parsed") == "failed":
+            route_state = "failed"
+
+        # "Heard" means the board is actually using a beacon-supplied address, not merely
+        # that it has ever seen a packet. A count of 400 with a stale packet and a fallback
+        # to the compiled-in address is not "the beacon is working".
+        source = server.get("source")
+        beacon_state = "fallback" if source == "config" else (
+            "heard" if source == "beacon" else "silent")
+
         return {
             "host": host,
-            "ok": document is not None,
-            "error": error,
-            "invalid": invalid,
-            "led_fetch": led.get("last_fetch") if document is not None else None,
-            "led_mode": led.get("mode") if document is not None else None,
-            "beacon_count": beacon.get("count") if document is not None else None,
-            "server_host": ((document or {}).get("server") or {}).get("host"),
+            "ok": True,
+            "error": "",
+            "invalid": "",
+            "led_fetch": fetch,
+            "led_mode": led.get("mode"),
+            "led_route": route_state,
+            "beacon": beacon_state,
+            "beacon_count": beacon.get("count"),
+            "server_host": server.get("host") or "",
+            "document": document,     # for the reader states, which are reported as-is
         }
 
     def _describe(self, now: float) -> dict:
@@ -335,6 +447,12 @@ def _age(now: float, stamp) -> Optional[float]:
         value = float(stamp)
     except (TypeError, ValueError):
         return None
+    # NaN and the infinities are floats, so `value <= 0` does not catch them: NaN compares
+    # false against everything and inf is greater than 0, which made `now - inf` an age of
+    # minus infinity and `now - nan` a NaN that JSON would happily emit as `NaN`. Both then
+    # read as "valid" to anything that does not check. A timestamp must be finite to be used.
+    if not math.isfinite(value):
+        return None
     if value <= 0:
         return None
     age = now - value
@@ -373,7 +491,9 @@ def build(runtime_path: Optional[str], state_path: Optional[str],
     safe("pc", lambda: _pc_section(runtime, runtime_error, now, runtime_path))
     safe("perception", lambda: _perception_section(state, state_error, now))
     safe("publish", lambda: _publish_section(runtime, state, map_doc, route_doc, now))
-    safe("board", lambda: board.snapshot(now))
+    # peek, not snapshot: the collector owns the budget, and building a document is a
+    # read of the cache. A page refresh must not add a request to the board.
+    safe("board", lambda: board.peek(now))
     safe("events", lambda: _events_section(events, now))
 
     document = {
@@ -485,6 +605,8 @@ def _publish_section(runtime: Optional[dict], state: Optional[dict],
                      map_doc: Optional[dict], route_doc: Optional[dict],
                      now: float) -> dict:
     detail = (runtime or {}).get("publish") if isinstance((runtime or {}).get("publish"), dict) else {}
+    diag_detail = ((runtime or {}).get("diagnostics_write")
+                   if isinstance((runtime or {}).get("diagnostics_write"), dict) else {})
     route_ok = bool(route_doc)
     target = (route_doc or {}).get("target_spot") if route_ok else None
     state_age = _age(now, (state or {}).get("timestamp")) if state else None
@@ -514,9 +636,15 @@ def _publish_section(runtime: Optional[dict], state: Optional[dict],
         "route_present": route_ok,
         "route_target": target,
         "route_ok": bool((route_doc or {}).get("ok")) if route_ok else None,
+        # Two write paths, two answers. The diagnostic file being writable says nothing
+        # about whether the business document is being written.
         "write_ok": write_ok,
-        "write_failures": detail.get("write_failures", 0),
+        "write_failures": detail.get("failures", 0),
+        "write_last_success_age_s": detail.get("last_success_age_s"),
         "write_ok_historical": detail.get("ok") if runtime_stale else None,
+        "diagnostics_write_ok": diag_detail.get("ok"),
+        "diagnostics_write_failures": diag_detail.get("failures", 0),
+        "diagnostics_write_age_s": diag_detail.get("last_success_age_s"),
         "historical": bool(runtime_stale),
     }
 

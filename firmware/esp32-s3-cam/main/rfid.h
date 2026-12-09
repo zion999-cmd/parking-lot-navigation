@@ -67,6 +67,19 @@ bool rfid_port_stats(int port, rfid_port_stat_t *out);   /* port = 1..4 */
  *   last_round_age_ms  time since that round, monotonic, -1 = never
  *   tags             how many tags are in the field right now
  */
+/*
+ * `current` is the answer to "is it working now", and it is not the same as the counters:
+ *
+ *   ok       the last round completed recently enough to count
+ *   stale    the last round succeeded, but so long ago that the task has stopped
+ *            (a hung task would otherwise keep reporting "no tag" forever, which reads
+ *            as "the reader is fine and the field is empty" - the opposite of the truth)
+ *   error    the last round failed
+ *   never    no round has completed at all
+ *
+ * "Recently enough" is derived from the configured poll period, not invented: three periods
+ * plus a margin is a task that has stopped rather than one that is merely slow.
+ */
 typedef struct {
     uint32_t polls;
     uint32_t errors;              /* cumulative; history, not health */
@@ -75,6 +88,8 @@ typedef struct {
     int last_round_ok;            /* -1 never, 0 the last round failed, 1 it succeeded */
     int tags;
     int ports_with_select_failures;
+    const char *current;          /* ok / stale / error / never */
+    int64_t stale_after_ms;       /* the threshold used, so the page can state it */
 } rfid_health_t;
 
 void rfid_health(rfid_health_t *out);

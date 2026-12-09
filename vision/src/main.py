@@ -1445,14 +1445,21 @@ def main() -> int:
                 stall_warned = False
 
             if frame is None:
-                # Nothing to show yet. Keep the window alive and keep polling the
-                # keyboard: this used to `continue` straight past cv2.waitKey, so a
-                # slow stream froze the window and swallowed every key press.
-                if not args.headless and (cv2.waitKey(30) & 0xFF) in (ord('q'), 27):
+                # Nothing to show yet. Keep the window alive and keep polling the keyboard: this
+                # used to `continue` straight past cv2.waitKey, so a slow stream froze the window
+                # and swallowed every key press.
+                if not args.headless and (cv2.waitKey(30) & 0xFF) in (ord("q"), 27):
                     break
                 if time.time() - started > 20:
                     print("error: no frames at all", file=sys.stderr)
                     break
+                
+                # The runtime document is published from here too. Before the first frame,
+                # "connected, but no frame yet" is exactly the fact someone needs, and the
+                # diagnostic used to stay silent until a picture arrived - which is the one
+                # moment it was most useful.
+                if diag is not None:
+                    diag.publish(cam.stats if cam is not None else None)
                 if args.headless:
                     time.sleep(0.01)
                 continue

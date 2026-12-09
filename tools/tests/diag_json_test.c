@@ -73,6 +73,7 @@ int main(void)
     s.gate_hold_age_ms = -1;
     s.rfid_state = "absent";
     s.rfid_last_round = "never";
+    s.rfid_current = "never";
     s.rfid_last_round_ok = -1;
     s.rfid_last_round_age_ms = -1;
     s.mag_state = "unknown";
@@ -135,6 +136,7 @@ int main(void)
     s.gate_servo_us = 1900;
     s.rfid_state = "tag-present";
     s.rfid_last_round = "ok";
+    s.rfid_current = "ok";
     s.rfid_last_round_ok = 1;
     s.rfid_last_round_age_ms = 300;
     s.rfid_polls = 77;
