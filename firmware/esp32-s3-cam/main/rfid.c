@@ -37,6 +37,8 @@
 
 #include "rfid.h"
 
+#include <esp_timer.h>
+
 #if CONFIG_RFID_ENABLE
 
 #define TAG "rfid"
@@ -54,6 +56,15 @@ static rfid_tag_t s_tags[RFID_MAX_TAGS];
 static rfid_port_stat_t s_ports[5];          /* 1..4 */
 static int s_last_port;                      /* last port whose select was acknowledged */
 static uint32_t s_polls, s_errors, s_frames_rx, s_notifs, s_bytes_rx;
+
+/*
+ * The most recent round, for the aggregate diagnostic. A round is "ok" when the inventory
+ * completed; a select that was never acknowledged or an inventory that timed out are
+ * different failures and both count as "not ok" here, with `last_round` saying which.
+ */
+static int s_last_round_ok = -1;              /* -1 never */
+static const char *s_last_round = "never";
+static int64_t s_last_round_us;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -426,3 +437,26 @@ uint32_t rfid_bytes_rx(void) { return 0; }
 bool rfid_port_stats(int p, rfid_port_stat_t *o) { (void)p; (void)o; return false; }
 
 #endif
+
+void rfid_health(rfid_health_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->polls = s_polls;
+    out->errors = s_errors;
+    out->last_round = s_last_round;
+    out->last_round_ok = s_last_round_ok;
+    out->last_round_age_ms = (s_last_round_us > 0)
+                                 ? (esp_timer_get_time() - s_last_round_us) / 1000 : -1;
+    out->tags = rfid_tag_count();
+    int failing = 0;
+    for (int p = 1; p <= 4; p++) {
+        rfid_port_stat_t st;
+        if (rfid_port_stats(p, &st) && st.select_fail > 0) {
+            failing++;
+        }
+    }
+    out->ports_with_select_failures = failing;
+}

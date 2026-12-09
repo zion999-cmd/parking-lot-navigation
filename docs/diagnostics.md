@@ -3,6 +3,9 @@
 实现提交见文末。本文档是设计与数据契约，代码里的注释负责解释"为什么这样做"，
 这里负责回答"它由什么组成、每个字段能证明什么"。
 
+> **第二轮整改（如实记录）**：第一版有几个"数据不真实"的缺陷，评审指出了，本版修掉并
+> 补了生产者级回归测试。逐条见 §10「第一版缺陷与整改证据」。
+
 ---
 
 ## 1. 它要回答的问题，和它刻意不回答的问题
@@ -45,22 +48,33 @@
   "published_at": 1796800000,
   "process":  {"pid": 4242, "uptime_s": 1234.5},
   "input":    {"source_configured": "...", "source_effective": "...", "backend": "mjpeg-http",
-               "connected": true, "last_frame_at": 1796799999, "last_frame_age_s": 0.2,
+               "connected": true, "connected_since": 1796800000, "connected_for_s": 1234.5,
+               "last_frame_at": 1796799999, "last_frame_age_s": 0.2, "first_frame_at": 1796798000,
                "frames_received": 15230, "frames_skipped": 3, "decode_failures": 0,
-               "reconnects": 1, "receive_fps": 27.5, "last_error": ""},
-  "analysis": {"frames_analyzed": 15200, "last_analyzed_at": 1796799999,
-               "last_analyzed_age_s": 0.3, "analyze_fps": 26.9},
-  "publish":  {"ok": true, "error": "", "last_write_at": 1796800000, "write_failures": 0}
+               "connect_attempts": 4, "reconnects": 3, "reconnect_failures": 1,
+               "last_reconnect_ok": true, "last_reconnect_age_s": 30.0,
+               "last_disconnect_reason": "", "receive_fps": 27.5, "last_error": ""},
+  "analysis": {"iterations": 15250, "new_frames": 15200, "cached_frames": 50,
+               "frames_analyzed": 15200, "last_analyzed_age_s": 0.3,
+               "last_new_frame_age_s": 0.3, "analyze_fps": 26.9, "loop_fps": 27.0},
+  "publish":  {"ok": true, "error": "", "last_write_at": 1796800000,
+               "write_failures": 0, "last_write_age_s": 0.1}
 }
 ```
 
 关键区分：
 
 - **`source_configured` ≠ `source_effective`** —— 前者是 `--source` 说了什么，后者是实际连上的。
-  两者不同往往就是"换了相机/换了网络"。
-- **`connected` 与 `last_frame_age_s` 是两件事**。HTTP 流连着、却没有新帧，是这个系统最常见的形态，
-  合并成一个字段就再也分不开（S2）。
-- **从未收到帧时 `last_frame_age_s` 是 `null`**，不是 `0.0`。
+- **`connected` 来自 socket 生命周期**（`camera.py` 的 `StreamStats`），**不是**由"有没有收到过帧"推断。
+  推断在两头都会错：开了连接但没供帧会显示成"未连接"，供过一帧然后卡住会显示成"已连接"——
+  后者才是这里真正会遇到的故障。
+- **`connected` 与 `last_frame_age_s` 是两件事**（S2）。
+- **`reconnects` 是累计尝试次数，"现在是否在重连"看 `last_reconnect_ok` + `reconnect_failures`。**
+  第一版用 `reconnects > 0` 判断，结果开机后永久显示"正在重连"。
+- **`analysis` 有三个计数**：`iterations`（主循环跑了多少圈）、`new_frames`（真正拿到新帧）、
+  `cached_frames`（拿不到新帧、重算上一张）。**只有 `new_frames` 推进 `last_analyzed_at`**：
+  一个在原地空转的循环不是"在分析"。
+- **"从未发生"一律是 `null`**：`last_frame_age_s`、`connected_for_s`、`last_reconnect_ok`、`last_write_age_s`。
 
 ### 2.2 `out/events.json` —— 状态转换（`p0015.events/1`）
 
@@ -78,30 +92,45 @@
 
 ### 2.3 板子 `GET /api/diag` ——（`p0015.diag/1`）
 
-只读。**不取相机帧、不拉状态文档、不动舵机、不发网络请求。**
+只读。**不取相机帧、不拉状态文档、不动舵机、不发网络请求、不调用 `/api/camera-diag`**
+（那个探针会做多次 SCCB 寄存器读，适合一次性检查，不适合页面轮询）。
 
 ```json
 {"schema":"p0015.diag/1","source":"board",
- "identity":{"firmware":"0.2.87","ip":"...","wifi":"connected","rssi_dbm":-38,"uptime_ms":549000},
- "server":  {"host":"192.168.3.102","configured":"192.168.3.102","source":"beacon","certainty":"known"},
- "beacon":  {"count":412,"last_age_ms":900,"last_from":"192.168.3.102","last_changed_age_ms":55000},
+ "identity":{"firmware":"0.2.88","ip":"...","wifi":"connected","rssi_dbm":-38,"uptime_ms":549000},
+ "server":  {"host":"192.168.3.102","configured":"...","source":"beacon","certainty":"known"},
+ "beacon":  {"count":412,"last_age_ms":900,"last_from":"192.168.3.102",
+             "last_changed_age_ms":55000,"certainty":"known"},
  "camera":  {"fps":27.8,"frames_sent":15230,"clients":1,
-             "vsync":{"rising":15230,"intervals":15229,"certainty":"known"}},
- "led":     {"status":"ok","url":"http://...","last_fetch":"ok","http_code":200,
-             "last_attempt_age_ms":120,"last_fetch_ok_age_ms":120,"last_parse_ok_age_ms":120,
-             "document_ts":1796800000,"document_age_ms":620,
+             "vsync":{"rising":15230,"falling":15230,"intervals":15229,
+                      "avg_us":35900,"min_us":33000,"max_us":41000,"certainty":"known"}},
+ "led":     {"status":"ok","url":"...","route_url":"...",
+             "pipeline":{"http":"ok","json":"ok","spots":"ok","fresh":"ok"},
+             "http_code":200,
+             "route":{"http":"ok","parsed":"ok"},
+             "last_attempt_age_ms":120,"last_http_ok_age_ms":120,
+             "last_json_ok_age_ms":120,"last_spots_ok_age_ms":120,
+             "doc_ts_changed_age_ms":400,"document_ts":1796800000,
+             "document_age_ms":null,"document_age_reason":"the board's clock and the PC's are not synchronised; use doc_ts_changed_age_ms",
              "mode":"business","blank_reason":"",
-             "bays":{"known":48,"empty":46,"occupied":2,"other":0},
+             "bays":{"known":48,"empty":46,"occupied":2,"unknown":0,"navigation":0},
+             "rmt":{"ok":1,"failures":0},
              "output":{"computed":"business","physically_verified":false,"reason":"..."}},
  "gate":    {"state":"open","switch":{"level":true,"debounced":true},"hold_age_ms":4500,
              "servo_us":1900,"arm_position":{"commanded_us":1900,"confirmed":false,
                                             "certainty":"inferred"}},
- "rfid":    {"state":"tag-present","reads":8123},
- "mag":     {"state":"ok","channels":4,"reads":90012,"errors":3}}
+ "rfid":    {"state":"tag-present","last_round":"ok","last_round_ok":true,
+             "last_round_age_ms":240,"tags":1,"history":{"polls":8123,"errors":2}},
+ "mag":     {"state":"ok","channels":4,"ok_channels":4,"failing_channels":0,
+             "last_ok_age_ms":180,"history":{"reads":90012,"errors":3}}}
 ```
 
-**"未测量"与"测得为零"必须不同**：能缺的字段一律 `null` + `certainty: "unknown"` + `reason`。
-例如相机 VSYNC 探针没编进固件时，`rising` 是 `null` 而不是 `0`。
+**"未测量"与"测得为零"必须不同**：能缺的字段一律 `null` + `certainty: "unknown"` + `reason`；
+`pipeline` 里的阶段用 `"not-reached"` 表示前一步就失败了，**不等于** `"failed"`。
+
+**时钟规则（硬性）**：板子只报自己的单调年龄，**不把 PC 的 `timestamp` 与自己的时钟相减**。
+`document_ts` 是原始值，`doc_ts_changed_age_ms` 是"我们这边的单调时钟看到它最后一次变化的年龄"，
+两者都不依赖跨设备同步。`document_age_ms` 永远是 `null` 并附原因。
 
 ### 2.4 `GET /api/diag`（PC 聚合，`p0015.diag/1`）
 
@@ -145,7 +174,17 @@
 测试：`test_S4_unreachable_board_is_unknown_and_carries_no_data`、
 `test_S10_board_failure_after_success_reports_failure_not_the_old_values`。
 
-### 3.3 年龄在原地算
+### 3.3 只有一个 board 契约算数
+
+HTTP 200 加任意 JSON 不是诊断。文档必须带 `schema: p0015.diag/1`、`source: board` 和八个分区对象，
+否则分区标记为 `invalid` 且**不携带 data**。捕获门、错地址、版本不匹配都会落进这一类。
+
+### 3.4 一个分区坏掉不能拖垮其他分区
+
+每个分区各自在 guard 里构建。时间戳类型错、字段类型错，都是那个分区的问题——
+`section_errors` 会记下来，页面照样打开。
+
+### 3.5 年龄在原地算
 
 - 板子的计数器：板子用**自己的单调时钟**（`esp_timer_get_time()`）算年龄，PC 原样透传。
 - PC 的文件：用 PC 的 `now - published_at`。
@@ -163,8 +202,13 @@
 板子 `GET /api/diag` | **≤ 1 次/秒，且缓存共享** | 板子只有一个帧队列；页面开着手机不能变成负载 |
 `POST /api/bench` | 页面**从不**调用 | 它固定占用相机 20 秒 |
 
-`BoardPoller` 的缓存是单飞的：一秒内重复调用复用同一份结果（测试
-`test_S10_the_board_is_polled_on_a_budget`）。
+`BoardPoller` 的缓存是单飞的：锁**罩住整个请求**，第二个调用者等第一个拿回结果再复用，
+所以"每秒最多一次"在两个手机同时打开页面时依然成立。**成功和失败共用同一个预算**——
+失败后立刻重试会把一台死板子变成请求风暴。预算用 `time.monotonic()`：它是限速，不是时间戳，
+不能被系统对时拨走。
+
+**地址每次请求重新解析**（复用 `run/camera.txt` 这一套既有发现机制），
+地址一变就丢弃缓存：新设备不能继承旧设备的观测。
 
 ---
 
@@ -176,41 +220,83 @@
 |---|---|---|
 **实测** `observed` | 这次请求读到的，或计数器在本进程/本设备内维护的 | 文件时间戳、板子计数器 |
 **推断** `inferred` | 由别的观测推出来的 | 舵机位置（由脉宽推）、无 beacon 时的服务地址 |
+**过期** `stale` | 读到了，但太旧，不能当作"现在" | 运行时文档 >5 秒、状态文档 >5 秒、板子回答 >3 秒 |
+**不符合契约** `invalid` | 有东西回答了，但不是我们要的文档 | 200 + 非契约 JSON、地址指错设备 |
+**历史** `historical` | 留着做参考，**明确不是现在的证据** | 过期分区里的数字 |
 **未知** `unknown` | 没读到，或来源没在运行 | 板子不可达、探针没编进固件 |
 
 页面把未知**渲染成灰色 + 原因**，不渲染成 `0`、`—` 或绿色。
+**只有 `observed` 允许驱动结论**：页面里的"故障传导链"逐条检查 `certainty === "observed"`，
+不是当前的证据会单独列在"未参与推断"里，而不是被悄悄用上。
 
 ---
 
-## 6. 故障注入结果（S1–S10）
+## 6. 故障注入结果（S1–S10，按层级分开报告）
 
-全部在隔离环境执行，驱动的是真实代码与真实 socket。
+评审要求「不得混用验收层级」，所以结果分四类，各自标明证据来源。
 
-| 场景 | 结论 | 证据 |
+### 6.1 契约与格式测试（主机，无硬件）
+
+| 内容 | 位置 | 结果 |
 |---|---|---|
-**S1** 正常 | 五个分区齐全、各带来源/年龄/确定性；无全局布尔 | `test_S1_*` |
-**S2** 连接在、无新帧 | `connected=true` 同时 `last_frame_age_s=8.11`；车位全 `UNKNOWN` 带原因；`publish` 仍新鲜 | 合成源注入实测 + `test_S2_*` |
-**S3** 发布停止 | `write_ok=false` + `No space left` + 旧文档显旧；同时 `input.last_frame_age_s<1` | `test_S3_*` |
-**S4** 板子拉不到 | `board.certainty=unknown`，`data` 字段不存在 | `test_S4_*` |
-**S5** 全 UNKNOWN | `certainty=observed`（文档新鲜）+ `all_unknown_reason`；与通信故障分开 | `test_S5_*` + 实测截图 |
-**S6** Beacon | 计数与来源来自**板子**；`count=0` 是合法答案 | `test_S6_*` |
-**S7** RFID | `no-tag` / `error` / `no-data` / `tag-present` 四态分开 | `test_S7_*` + 固件分类 |
-**S8** 地磁 | `errors` 单独上报，不与 `reads` 合并 | `test_S8_*` |
-**S9** 恢复 | 只有真的读到新帧才出现 `stalled → frames`；仅等时间不产生事件 | 实测事件链 + `test_S9_*` |
-**S10** 诊断自身异常 | 板子不可达、写盘失败、`/api/diag` 500 都不影响页面与业务 | `test_S10_*` |
+板子文档能被 `json.loads` 解析 | `tools/tests/diag_document_test.py` | ✅ |
+八个分区齐全、schema/source 正确 | 同上 | ✅ |
+LED pipeline 四阶段、route 两阶段分开 | 同上 | ✅ |
+`document_age_ms` 恒为 null 且有原因 | 同上 | ✅ |
+`avg_us` 落在 min/max 之间 | 同上 | ✅ |
+RFID/地磁"当前"与"历史"分开 | 同上 | ✅ |
+RMT 从未发送 ≠ 发送成功 | 同上 | ✅ |
+格式化器缓冲截断可检测、转义正确 | `tools/tests/diag_json_test.c` | ✅ 30 项 |
 
-实测的事件链（合成源，S2 → S9）：
+⚠️ **第一版只做括号平衡检查，漏掉了一个真实的 JSON 语法错误**（LED 与 gate 之间少一个逗号）。
+上面这条 `json.loads` 检查是为此加的。
 
-```
-video       None      -> frames
-publish     None      -> ok
-video_link  None      -> connected
-video       frames    -> stalled       no frames for 2.0s     ← 注入停帧
-video_link  connected -> reconnecting  1 reconnect(s)
-video       stalled   -> frames                               ← 恢复，由新帧确认
-```
+### 6.2 生产者故障注入（主机，驱动真实代码）
 
----
+| 场景 | 证据 | 结果 |
+|---|---|---|
+**S2** 连接在、无新帧 | `camera` + `runtime_diag`：`connected=true` 同时 `last_frame_age_s=9.99`；`iterations 945 / new_frames 465 / cached 480` | ✅ |
+**S2'** 首连失败、从未收到帧 | `camera.MjpegHttpReader` 抛错 + `StreamStats.age_of_last_frame() is None` | ✅ |
+**S3** 发布停止 | `write_ok=false` + 旧文档显旧；分区 `stale` 时 `write_ok=None`（不冒充正常） | ✅ |
+**S5** 全 UNKNOWN | `certainty=observed` + `all_unknown_reason`；`historical` 不参与传导链 | ✅ |
+**S9** 恢复 | 只有真的解码到新帧才 `stalled → frames`；等时间不产生事件 | ✅ |
+**S10** 分区隔离 | 一个分区抛错 → `section_errors` 记录，其余照常 | ✅ |
+LED 逐阶段 | `tools/tests/led_diag_state_test.c`：HTTP 失败 → json `not-reached`；JSON 失败 → spots `not-reached`；json 失败不改 http 的成功时间；RMT 失败不被成功覆盖；全 UNKNOWN + 目标黄灯 → `business` | ✅ 40 项 |
+年龄反例 | 缺失/空串/非数字/0/负数/未来/布尔/列表/字典 → 全部 `None` | ✅ |
+
+### 6.3 真实 HTTP 集成（本机 socket，真实服务器）
+
+| 场景 | 结果 |
+|---|---|
+**S1** 正常 | 五分区 `observed`，各带来源/年龄/确定性 | ✅ |
+**S4** 板子不可达 | `unknown` 且**无 `data`** | ✅ |
+**S6** Beacon | 计数/来源来自板子；`count=0` 是合法答案 | ✅ |
+**S7/S8** 读者 | 四态 RFID、逐通道地磁 | ✅（固件分类 + 页面渲染） |
+**S10** 并发 | 5 个客户端同时请求 → **board 请求 1 次** | ✅ |
+**S10** 板子失败不影响页面 | `/api/diag` 200 + 页面 200 | ✅ |
+板子 200 但非契约 | 5 种伪造响应全部 `invalid` 且不带 data | ✅ |
+成功→失败 | 直接报 `unknown`，不留旧值 | ✅ |
+失败→恢复 | 一次成功回答即恢复 | ✅ |
+运行中换地址 | 新地址的固件版本可见，旧地址读数不继承 | ✅ |
+事件不依赖浏览器 | 服务端观测 → 写 `events_board.json` → 下次请求可见 | ✅ |
+事件写入后可被读到 | `MergedEvents` 每次重读，新事件立刻出现 | ✅ |
+
+固件 fixture 是**用固件自己的格式化器**生成的（`tools/tests/diag_fixture.c` → `diag_json.c`），
+不是手写的 JSON。
+
+### 6.4 真实固件与硬件验证
+
+| 项目 | 状态 |
+|---|---|
+固件 0.2.88 编译 | ✅ `0x15be90` 字节，应用分区剩余 65% |
+固件 0.2.88 发布到 OTA 服务器 | ✅ `sha256 9fd8dc57d12b19c52b9e7be309343b1696f1cf87c9b1acb2ae9e311a45e47ee6` |
+固件 0.2.88 刷入板子 | ❌ **HARDWARE BLOCKED** —— 板子不可达（`ping` 100% 丢包，ARP `incomplete`）|
+板子 `/api/diag`、`/api/camera-diag` 真实 200 | ❌ 同上，**未验证** |
+ESP32 内存占用前后对比 | ❌ 需要板子串口 |
+LED 两条全黑链路哪条成立 | ❌ 需要串口 `led=` 与 PC `reason` 时间对齐 |
+`POST /api/bench` 对视觉帧率的影响 | ❌ 需要板子 |
+
+**不得把 6.1–6.3 当作 6.4 通过。** 板子侧的每一个字段目前都只在主机上验证过。
 
 ## 7. 性能对比
 
@@ -221,14 +307,14 @@ video       stalled   -> frames                               ← 恢复，由�
 不开诊断 | 14.9 fps | 14.1 fps |
 开诊断 | 14.5 fps | 14.1 fps |
 
-- 主循环差异在噪声范围内（±0.4 fps，样本 9 vs 6）；**接收帧率完全相同** ——
-  诊断没有引入新的流消费者。
-- 磁盘：`runtime_diag.json` 763 字节，`events.json` 495 字节（稳态不写）；5000 次转换后 27 KB，保留 200 条。
-- 板子 `GET /api/diag`：每请求一次 snprintf + 一次 4 KB 栈缓冲，不取帧、不发网络请求。
+- 主循环差异在噪声范围内；**接收帧率完全相同** —— 诊断没有引入新的流消费者。
+- 磁盘：`runtime_diag.json` 763 字节，`events.json` 495 字节（稳态不写）；
+  5000 次转换后 27 KB，保留 200 条。
+- 板子 `GET /api/diag`：一次 snprintf + 一次 4 KB 静态缓冲，**不取帧、不发网络请求**。
+- 事件文件现在是两个（一写者一个），每个上限 200 条，所以磁盘上限翻倍：
+  两个最坏情况 200 条 × ~140 字节 ≈ 56 KB。
 
-⚠️ **未实测**：ESP32 侧内存占用与相机帧率影响的**真机**对比 —— 见 §9。
-
----
+⚠️ **未实测**：ESP32 侧内存与相机帧率影响的**真机**对比 —— 板子不可达，见 §6.4。
 
 ## 8. P0014 遗留事项（本轮已收口）
 
@@ -244,13 +330,79 @@ PC API 完整性检查静默忽略新常量 | 改为从 `serve.py` 源码中发�
 
 | 项目 | 状态 | 原因 |
 |---|---|---|
-固件 0.2.87 **已编译、已发布**（1421712 字节，SHA256 `214be212…`） | ✅ 构建与发布完成 | — |
-固件 0.2.87 **未部署到板子** | ✗ 待现场 | 板子在部署前掉线（`ping` 100% 丢包、ARP `incomplete`、全 /24 的 :80 无响应） |
-板子 `/api/diag`、`/api/camera-diag` 的**真实 200** | ✗ 待现场 | 同上。当前所有板子侧字段来自**固件格式化器的真实输出**（`tools/tests/diag_fixture.c` 用 `diag_json.c` 生成），不是手写 JSON |
-`POST /api/bench` 对视觉帧率的影响幅度 | ✗ 未测 | 需要板子 |
-ESP32 内存占用前后对比 | ✗ 未测 | 需要板子串口日志 |
-LED 两条全黑链路哪条成立 | ✗ 待现场 | 需要串口 `led=` 与 PC 侧 `reason` 时间对齐 |
+固件 0.2.88 编译 + 发布 | ✅ 完成 | sha256 `9fd8dc57…`，1425040 字节 |
+固件 0.2.88 刷入板子 | ❌ **HARDWARE BLOCKED** | 板子不可达（`ping` 100% 丢包、ARP `incomplete`）|
+板子 `/api/diag`、`/api/camera-diag` 真实 200 | ❌ 未验证 | 同上 |
+ESP32 内存占用前后对比 | ❌ 未测 | 需要板子串口 |
+`POST /api/bench` 对视觉帧率的影响 | ❌ 未测 | 需要板子 |
+LED 两条全黑链路哪条成立 | ❌ 仍未证实 | 需要串口 `led=` 与 PC 侧 `reason` 时间对齐 |
 
 **截图说明**：`docs/p0015/diag-normal.jpg`、`diag-fault.jpg`、`diag-recovered.jpg`
-渲染的是**合成板子夹具**（值虚构、结构由固件格式化器生成）；
-`diag-board-offline.jpg` 是生产环境真实状态（板子确实离线）。
+渲染的是**合成板子夹具**（值虚构，**结构由固件自己的格式化器生成**）；
+`diag-board-offline.jpg` 是生产环境真实状态（板子确实离线，状态文档已过期）。
+
+## 10. 第一版缺陷与整改证据
+
+评审指出的每一条，以及对应的、**在旧实现上会失败的**回归测试。
+
+| # | 缺陷 | 整改 | 会失败的测试 |
+|---|---|---|---|
+1 | `connected` 由 `last_frame_at > 0` 推断 | `StreamStats.connected` 由 socket 生命周期维护 | `test_camera_reports_connected_before_any_frame` |
+2 | 累计 `reconnects > 0` 就永久判定"正在重连" | `last_reconnect_ok` + `reconnect_failures` | `test_reconnects_being_non_zero_does_not_mean_reconnecting_now` |
+3 | 缓存帧重算也算"分析"，刷新分析时间 | `note_iteration(is_new_frame)`；只有新帧推进时间 | `test_a_cached_pass_does_not_advance_the_analysis_time` |
+4 | 板子地址只在启动时解析一次 | 每次请求重新解析 + 地址变化丢弃缓存 | `test_the_address_is_resolved_every_time_and_a_change_discards_the_cache` |
+5 | 失败后立即重试 | 成功/失败共用单调时间预算 | `test_the_budget_covers_success_and_failure_alike` |
+6 | 任意 JSON 被当成板子诊断 | `validate_board_document()`，六项契约检查 | `test_an_http_200_that_is_not_the_contract_is_rejected` |
+7 | `serve.py` 只读一次 `events.json` | `MergedEvents` 每次重读；一写者一文件 | `test_the_reader_sees_events_written_after_it_started` |
+8 | 拉取成功与解析成功共用时间戳 | HTTP/JSON/spots/新鲜度各自记录 | `led_diag_state_test.c`（"last_json_ok 未推进"）|
+9 | JSON/spots 失败时保留旧输出模式 | 失败分支一律 `led_diag_output(MODE_STALE, …)` | 同上（json 失败 → 模式随帧） |
+10 | RMT 失败被外层 `transmit_ok = true` 覆盖 | `led_diag_rmt()` 在 `led_show()` 里记录，调用方不再写 | 同上（失败不被成功覆盖） |
+11 | 从未发送默认"成功" | `rmt_ok` 初值 -1，格式化器输出 `null` | 同上 + `diag_document_test.py` |
+12 | 全 UNKNOWN 但有导航目标时误报全黑 | 目标像素计入 `navigation`，`lit = empty+occupied+navigation` | 同上（"one target pixel means not dark"）|
+13 | 跨设备减时钟当数据年龄 | `document_age_ms` 恒 null + 原因；改为 `doc_ts_changed_age_ms` | `diag_document_test.py`（三份文档都检查）|
+14 | 过期运行时文件仍报"发布正常" | 过期时 `write_ok = None`，分区 `stale` | `test_a_broken_timestamp_in_the_runtime_document_is_not_a_current_reading` |
+15 | `age=None` 格式化异常 | `_age()` 对 9 类非法输入返回 None（含未来时间） | `test_age_is_null_for_every_impossible_timestamp` |
+16 | 单分区异常拖垮整页 | 每分区独立 guard + `section_errors` | `test_a_section_that_fails_does_not_take_the_others_down` |
+17 | RFID 用累计错误比例代表当前健康 | 最近一轮结果 + 年龄；累计标注 history | `diag_document_test.py`（last_round / history）|
+18 | 地磁无逐通道状态 | `mag_diag_channels()` + `ok/failing/last_ok_age_ms` | 同上 |
+19 | VSYNC 平均值被标成 max，未知 min 伪装成 0 | `avg_us/min_us/max_us` 三个数，未测为 null | `diag_document_test.py`（avg 落在 min..max）|
+20 | 板子文档有 JSON 语法错误却通过测试 | 新增 `diag_document_test.py` 做 `json.loads` | 该文件本身（旧实现必失败）|
+21 | 页面把历史/累计/未知当当前正常 | `isCurrent()` 门禁；`historical`/`stale`/`invalid` 独立徽标；传导链只用 `observed` | 页面断言 + CDP 检查 |
+22 | P0014 调查报告 §6 把路径 A 写成已证实 | 已改写为"仍未证实，需串口证据"（`git diff` 可见） | 人工复核 |
+
+## 11. 现场操作（Owner 需要做的）
+
+板子在整改期间不可达（`ping` 100% 丢包、ARP `incomplete`），所以固件**没有刷入**。
+固件已编译并发布，板子回到网络后可以自己拉取：
+
+```bash
+# 1) 确认板子在网
+ping -c 3 192.168.3.118
+curl -s -o /dev/null -w '%{http_code}
+' http://192.168.3.118/
+
+# 2) 让板子检查更新（它也会在开机时自己检查）
+curl -s -X POST http://192.168.3.118/api/ota/check
+
+# 3) 确认版本
+curl -s http://192.168.3.118/ | grep -oE 'Firmware</td><td>[0-9.]+'
+
+# 4) 读板子的诊断
+curl -s http://192.168.3.118/api/diag | python3 -m json.tool | head -40
+curl -s -o /dev/null -w '%{http_code}
+' http://192.168.3.118/api/camera-diag   # 应为 200
+
+# 5) 现场对照（需要 USB 串口线）
+python3 tools/serial_capture.py --port /dev/cu.usbserial-XXXX --out run/serial.log
+#   在串口里看 led= 字段，同时看 PC 侧 curl -s :8010/api/diag 的 led.pipeline
+```
+
+要验证的两条 LED 链路：
+
+| 场景 | 期望 |
+|---|---|
+正常 | `led.pipeline` 四阶段全 `ok`，`mode=business`，`rmt.ok=1` |
+拔掉 PC 的网（板子还在） | `pipeline.http = failed`，`mode=dark-stale`，串口 `led=stale` |
+PC 在但视觉停帧 | `pipeline.http = ok`，`mode=dark-unknown`，串口 `led=ok` |
+
+第 2、3 行的区别就是这次整改要区分的东西：**板子在线但取不到文档** vs **文档正常但内容画不出颜色**。

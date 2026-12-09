@@ -11,25 +11,40 @@ failures this sandbox actually has are not variations of one failure -
 - and a boolean makes all four look the same. So this document is a set of sections, each
 carrying its own source, its own age, its own reason, and its own certainty.
 
-Three rules the code enforces rather than documents:
+Rules the code enforces rather than documents:
 
-1. **An age is computed where the observation was made.** For the board's own counters, the
-   board computes the age (monotonic clock since boot) and this module passes it through
-   untouched. For PC-side files, the age is `now - published_at` on the PC's clock. The two
-   clocks are never subtracted from each other.
+1. **An age is computed where the observation was made.** For the board, the board computes
+   its own monotonic ages and this module passes them through. For PC files, the age is
+   `now - published_at` on the PC clock. The two clocks are never subtracted from each other
+   - an ESP32 wall clock and a PC timestamp have no agreed offset, so their difference is not
+   an age, it is a number that looks like one.
 
-2. **A cached board reading is never presented as live.** When the board cannot be reached,
+2. **A cached board reading is never presented as live.** When the board cannot be reached
    the board section becomes unknown and says when it last answered. It does not keep
-   showing the last good values, which would be the most convincing kind of wrong.
+   showing the last good values: that is the most convincing kind of wrong.
 
-3. **Certainty is part of the contract.** `observed` for something read this time,
-   `inferred` for something worked out from another reading, `unknown` for something not
-   read at all. The page renders those three differently, so "we do not know" cannot be
-   mistaken for "it is fine".
+3. **The address is resolved per request, not once.** The board's IP comes from DHCP and from
+   whatever network the sandbox is on; caching it at startup means the console keeps asking
+   an address nobody is listening on, and - worse - a board that returns on a different
+   address inherits the old one's readings. The host is re-resolved from run/camera.txt every
+   time the budget allows, and an address change discards the cache.
 
-Nothing here writes to the business documents, and the board is polled on a budget: at most
-once per second, single-flight, and the result is shared by every caller. A diagnostics page
-left open on a phone must not add load to a camera that has one frame queue.
+4. **Only the board's own contract counts as a board reading.** Any HTTP 200 with a JSON body
+   is not a diagnosis. The document must carry the expected schema and the sections this
+   module reads; anything else is reported as invalid rather than passed through, because a
+   captive portal or a wrong host answering 200 would otherwise look like a healthy board.
+
+5. **One failing section must not take the others down.** Each is built behind its own guard;
+   a broken timestamp or a wrong field type becomes that section's problem, not the page's.
+
+Six certainty values are used, because there are six different things to say:
+
+    observed      read this time, or a counter maintained by the observer
+    inferred      worked out from another reading
+    unknown       not read at all
+    stale         read, but too old to call current
+    historical    read some time ago, kept for context, explicitly not current
+    invalid       something answered but not with the contract we asked for
 """
 
 from __future__ import annotations
@@ -40,200 +55,397 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Callable, Optional
 
 SCHEMA = "p0015.diag/1"
+BOARD_SCHEMA = "p0015.diag/1"
 
 # Freshness thresholds. These are about *reading the documents*, not about the perception
 # rules: the bay states keep whatever policy main.py applies.
 RUNTIME_STALE_S = 5.0          # runtime_diag.json older than this is not current
-BOARD_CACHE_S = 1.0            # the board is asked at most this often
-BOARD_UNKNOWN_AFTER_S = 15.0   # no answer for this long and the board section is unknown
+STATE_STALE_S = 5.0            # parking_state.json older than this is not current
+BOARD_BUDGET_S = 1.0           # at most one board request per second, success or failure
+BOARD_DATA_STALE_S = 3.0       # an answer older than this is no longer called current
+
+# The keys this module actually reads out of the board's document. A response missing any of
+# them is not a board diagnosis, whatever else it may be.
+BOARD_REQUIRED = ("identity", "server", "beacon", "camera", "led", "gate", "rfid", "mag")
+
+
+class ContractError(ValueError):
+    """The thing we were given answers HTTP 200 but is not the document we asked for."""
+
+
+def _monotonic() -> float:
+    """The clock to budget with.
+
+    `time.monotonic()` cannot go backwards and is unaffected by the user or by NTP moving the
+    wall clock, which matters here: the budget is a rate limit, and a rate limit that can be
+    reset by a clock jump is not one. Ages of files still use wall time, because the
+    timestamps in them are wall time.
+    """
+    return time.monotonic()
+
+
+def validate_board_document(document) -> dict:
+    """Accept only the board's own contract. Raises ContractError otherwise."""
+    if not isinstance(document, dict):
+        raise ContractError(f"expected a JSON object, got {type(document).__name__}")
+    schema = document.get("schema")
+    if schema != BOARD_SCHEMA:
+        raise ContractError(f"schema is {schema!r}, expected {BOARD_SCHEMA!r}")
+    missing = [key for key in BOARD_REQUIRED if key not in document]
+    if missing:
+        raise ContractError(f"missing section(s): {', '.join(missing)}")
+    if document.get("source") != "board":
+        raise ContractError(f"source is {document.get('source')!r}, expected 'board'")
+    for key in BOARD_REQUIRED:
+        if not isinstance(document[key], dict):
+            raise ContractError(f"{key} is {type(document[key]).__name__}, expected an object")
+    return document
 
 
 class BoardPoller:
     """Asks the board for /api/diag, on a budget, and remembers how that went.
 
-    Single-flight and cached: pages can be left open, and the camera behind this has one
-    frame queue. The poller never blocks a request for longer than the board's own timeout,
-    and when it fails the failure - not the last success - is what gets reported.
+    Single-flight and shared: pages can be left open, and the camera behind this has one
+    frame queue, so a diagnostics page must not become load. Concurrency is handled by
+    holding the lock across the request - a second caller waits for the first answer and
+    reuses it rather than starting its own request - which is the only way "at most once per
+    second" survives being asked by two phones at the same moment.
+
+    The budget covers failures too. Retrying a failure immediately is how a poller turns a
+    dead board into a request storm; a failed request starts the same one-second clock as a
+    successful one.
     """
 
-    def __init__(self, host: str = "", timeout: float = 2.0):
-        self.host = host.rstrip("/") if host else ""
+    def __init__(self, host: str = "", timeout: float = 2.0,
+                 resolve: Optional[Callable[[], str]] = None,
+                 observer: Optional[Callable[[dict], None]] = None):
+        self._host = (host or "").rstrip("/")
         self.timeout = timeout
+        self._resolve = resolve
+        self._observer = observer          # told about every attempt, for the event log
         self._lock = threading.Lock()
         self._document: Optional[dict] = None
-        self._fetched_at = 0.0
+        self._requested_host = ""          # the host the cached document came from
+        self._fetched_at = 0.0             # wall clock, for the reported age
+        self._last_attempt = 0.0           # monotonic, for the budget
         self._failed_at = 0.0
         self._error = ""
+        self._invalid = ""
         self._requests = 0
+        self._budget_skips = 0
+        self.address_changes = 0
+
+    # -- address lifecycle --------------------------------------------------
+
+    @property
+    def host(self) -> str:
+        """The address in use. Re-resolved from the discovery cache on every read."""
+        if self._resolve is not None:
+            try:
+                fresh = (self._resolve() or "").rstrip("/")
+            except Exception:                        # noqa: BLE001 - discovery must not raise here
+                fresh = ""
+            if fresh and fresh != self._host:
+                if self._host:
+                    self.address_changes += 1
+                    # A different board is a different set of observations: the old readings
+                    # describe a device that is no longer the one being asked.
+                    self._document = None
+                    self._requested_host = ""
+                self._host = fresh
+        return self._host
 
     def set_host(self, host: str) -> None:
-        self.host = (host or "").rstrip("/")
+        host = (host or "").rstrip("/")
+        if host != self._host:
+            self._document = None
+            self._requested_host = ""
+            self._host = host
+
+    # -- the request --------------------------------------------------------
 
     def snapshot(self, now: Optional[float] = None) -> dict:
-        """The board section. Never raises; a failure is a documented state."""
+        """The board section. Never raises; every outcome is a documented state."""
         now = now if now is not None else time.time()
-        if not self.host:
-            return self._unknown(now, "no board address is known")
+        host = self.host
+        if not host:
+            return self._unknown("no board address is known")
 
-        with self._lock:
-            fresh = self._document is not None and (now - self._fetched_at) < BOARD_CACHE_S
-            if not fresh:
-                self._fetch(now)
+        with self._lock:                             # single flight: the second caller waits
+            if self._document is not None and self._requested_host == host:
+                age = now - self._fetched_at
+                if age < BOARD_BUDGET_S:
+                    return self._describe(now)
+            elif self._document is not None and self._requested_host != host:
+                self._document = None
+
+            if _monotonic() - self._last_attempt < BOARD_BUDGET_S:
+                # Budget spent. Answer with what we have - which is the previous state, and
+                # after a failure that is "unknown", not the last good reading.
+                self._budget_skips += 1
+                return self._describe(now)
+
+            self._fetch(host, now)
             return self._describe(now)
 
-    # -- internals ---------------------------------------------------------
-
-    def _fetch(self, now: float) -> None:
+    def _fetch(self, host: str, now: float) -> None:
         self._requests += 1
-        url = f"{self.host}/api/diag"
+        self._last_attempt = _monotonic()
+        url = f"{host}/api/diag"
+        error = ""
+        invalid = ""
+        document = None
         try:
             with urllib.request.urlopen(url, timeout=self.timeout) as response:
                 body = response.read(65536)
-            document = json.loads(body.decode("utf-8"))
-            if not isinstance(document, dict):
-                raise ValueError("not a JSON object")
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
-            self._error = f"{type(exc).__name__}: {exc}"
-            self._failed_at = now
-            # The document is dropped on purpose. Keeping it would let a stale reading be
-            # shown as current, which is the failure mode this whole module exists to avoid.
+            document = validate_board_document(json.loads(body.decode("utf-8")))
+        except ContractError as exc:
+            invalid = str(exc)
+        except json.JSONDecodeError as exc:
+            invalid = f"not JSON: {exc}"
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        except ValueError as exc:                    # decode errors, oversized, etc.
+            invalid = f"{type(exc).__name__}: {exc}"
+
+        if document is not None:
+            self._document = document
+            self._requested_host = host
+            self._fetched_at = now
+            self._error = ""
+            self._invalid = ""
+        else:
+            # Nothing is kept: an unknown board carries no data at all.
             self._document = None
-            return
-        self._document = document
-        self._fetched_at = now
-        self._error = ""
+            self._requested_host = ""
+            self._failed_at = now
+            self._error = error
+            self._invalid = invalid
+
+        if self._observer is not None:
+            try:
+                self._observer(self._observation(host, document, error, invalid))
+            except Exception:                        # noqa: BLE001 - observation must not break a read
+                pass
+
+    def _observation(self, host: str, document, error: str, invalid: str) -> dict:
+        """What was just learned, in the shape the event log wants."""
+        led = (document or {}).get("led") or {}
+        beacon = (document or {}).get("beacon") or {}
+        return {
+            "host": host,
+            "ok": document is not None,
+            "error": error,
+            "invalid": invalid,
+            "led_fetch": led.get("last_fetch") if document is not None else None,
+            "led_mode": led.get("mode") if document is not None else None,
+            "beacon_count": beacon.get("count") if document is not None else None,
+            "server_host": ((document or {}).get("server") or {}).get("host"),
+        }
 
     def _describe(self, now: float) -> dict:
         if self._document is None:
-            # age_s means "how old is the last answer", and is null when there never was
-            # one. Reporting the time since the *failure* here made a first-ever timeout
-            # look like a fresh reading ("age 0.0"), which is the confusion to avoid.
             last_answer = round(now - self._fetched_at, 1) if self._fetched_at else None
             failing_for = round(now - self._failed_at, 1) if self._failed_at else None
+            if self._invalid:
+                return {
+                    "certainty": "invalid",
+                    "source": f"{self._host}/api/diag",
+                    "age_s": last_answer,
+                    "reason": f"answered, but not with the diagnostic contract: {self._invalid}",
+                }
             reason = self._error or "the board has never answered"
             if failing_for is not None and failing_for >= 1.0:
                 reason = f"{reason} (failing for {failing_for:.0f}s)"
-            return self._unknown(now, reason, last_answer)
-        age = round(now - self._fetched_at, 1)
+            return self._unknown(reason, last_answer)
+
+        age = now - self._fetched_at
+        if age > BOARD_DATA_STALE_S:
+            # Read, but not recently enough to call current. Keeping it visible as stale is
+            # deliberate - unlike a failure, nothing contradicts these numbers; they are just
+            # old, and saying so is more useful than discarding them.
+            return {
+                "certainty": "stale",
+                "source": f"{self._requested_host}/api/diag",
+                "age_s": round(age, 1),
+                "reason": f"last answer is {age:.1f}s old",
+                "data": self._document,
+            }
         return {
             "certainty": "observed",
-            "source": f"{self.host}/api/diag",
-            "age_s": age,
+            "source": f"{self._requested_host}/api/diag",
+            "age_s": round(age, 1),
             "reason": "",
             "data": self._document,
         }
 
-    def _unknown(self, now: float, reason: str, age: Optional[float] = None) -> dict:
+    def _unknown(self, reason: str, age: Optional[float] = None) -> dict:
         return {
             "certainty": "unknown",
-            "source": f"{self.host}/api/diag" if self.host else "",
+            "source": f"{self._host}/api/diag" if self._host else "",
             "age_s": age,
             "reason": reason,
-            # No "data": an unknown section carries no numbers, so nothing can be read out
-            # of a stale snapshot by accident.
+            # No "data": an unknown section carries no numbers, so nothing can be read out of
+            # a stale snapshot by accident.
         }
 
     @property
     def requests(self) -> int:
         return self._requests
 
+    @property
+    def budget_skips(self) -> int:
+        return self._budget_skips
 
-def _read_json(path: Optional[str]) -> Optional[dict]:
+
+# ---------------------------------------------------------------------------
+# PC-side sections
+# ---------------------------------------------------------------------------
+
+def _read_json(path: Optional[str]) -> tuple:
+    """(document, error). Never raises: a broken file is a fact about the file."""
     if not path:
-        return None
+        return None, "no path"
     try:
         with open(path, encoding="utf-8") as handle:
             document = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    return document if isinstance(document, dict) else None
+    except FileNotFoundError:
+        return None, "not written yet"
+    except (OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(document, dict):
+        return None, f"expected an object, got {type(document).__name__}"
+    return document, ""
 
 
 def _age(now: float, stamp) -> Optional[float]:
+    """Age of a wall-clock timestamp, or None when there is not a usable one.
+
+    None and 0 are different answers and the page renders them differently: None means "no
+    usable timestamp" (missing, zero, wrong type, in the future), 0 means "just now". A future
+    timestamp is not a negative age; it is a clock or a document that cannot be trusted, so
+    it is reported as unusable rather than as -12 seconds.
+    """
+    if stamp is None or isinstance(stamp, bool):
+        return None
     try:
         value = float(stamp)
     except (TypeError, ValueError):
         return None
     if value <= 0:
         return None
-    return round(now - value, 2)
+    age = now - value
+    if age < -1.0:                       # more than a second in the future: not a usable age
+        return None
+    return round(max(age, 0.0), 2)
 
 
 def build(runtime_path: Optional[str], state_path: Optional[str],
           map_path: Optional[str], route_path: Optional[str],
           board: BoardPoller, events=None,
           now: Optional[float] = None) -> dict:
-    """Assemble the whole diagnostic document from what is on disk and what the board said."""
+    """Assemble the whole diagnostic document. One broken section stays one broken section."""
     now = now if now is not None else time.time()
 
-    runtime = _read_json(runtime_path)
-    state = _read_json(state_path)
-    map_doc = _read_json(map_path)
-    route_doc = _read_json(route_path)
+    errors = {}
+    sections = {}
 
-    return {
+    def safe(name, builder):
+        try:
+            sections[name] = builder()
+        except Exception as exc:                     # noqa: BLE001 - isolation is the point
+            errors[name] = f"{type(exc).__name__}: {exc}"
+            sections[name] = {
+                "certainty": "unknown",
+                "source": "",
+                "age_s": None,
+                "reason": f"this section failed while being built: {errors[name]}",
+            }
+
+    runtime, runtime_error = _read_json(runtime_path)
+    state, state_error = _read_json(state_path)
+    map_doc, _map_error = _read_json(map_path)
+    route_doc, _route_error = _read_json(route_path)
+
+    safe("pc", lambda: _pc_section(runtime, runtime_error, now, runtime_path))
+    safe("perception", lambda: _perception_section(state, state_error, now))
+    safe("publish", lambda: _publish_section(runtime, state, map_doc, route_doc, now))
+    safe("board", lambda: board.snapshot(now))
+    safe("events", lambda: _events_section(events, now))
+
+    document = {
         "schema": SCHEMA,
         "generated_at": int(now),
-        "sections": {
-            "pc": _pc_section(runtime, now, runtime_path),
-            "perception": _perception_section(state, now),
-            "publish": _publish_section(runtime, state, map_doc, route_doc, now),
-            "board": board.snapshot(now),
-            "events": _events_section(events, now),
-        },
+        "sections": sections,
         "notes": [
             "Each section carries its own source, age and certainty; there is deliberately "
             "no combined ok/failed field.",
             "Board ages are computed on the board from its own monotonic clock; PC ages are "
             "computed here. The two clocks are never subtracted from each other.",
-            "A board section of certainty unknown carries no data, so a stale reading "
-            "cannot be mistaken for a live one.",
+            "An unknown or invalid board section carries no data, so a stale reading cannot "
+            "be mistaken for a live one.",
+            "stale means read but too old to call current; historical means kept for context "
+            "and explicitly not evidence about now.",
         ],
     }
+    if errors:
+        document["section_errors"] = errors
+    return document
 
 
-def _pc_section(runtime: Optional[dict], now: float, path: Optional[str]) -> dict:
+def _pc_section(runtime: Optional[dict], error: str, now: float,
+                path: Optional[str]) -> dict:
     if runtime is None:
         return {
             "certainty": "unknown",
             "source": path or "",
             "age_s": None,
-            "reason": "the vision loop has not published its runtime document",
-            "process": {}, "input": {}, "analysis": {},
+            "reason": f"the vision loop has not published its runtime document ({error})",
+            "process": {}, "input": {}, "analysis": {}, "publish_detail": {},
         }
     age = _age(now, runtime.get("published_at"))
     stale = age is None or age > RUNTIME_STALE_S
     section = {
-        "certainty": "unknown" if stale else "observed",
+        "certainty": "stale" if stale else "observed",
         "source": path or "",
         "age_s": age,
-        "reason": (f"the runtime document is {age:.0f}s old" if stale else ""),
+        "reason": (f"the runtime document is {'of unknown age' if age is None else f'{age:.0f}s old'}"
+                   if stale else ""),
         "process": runtime.get("process") or {},
         "input": runtime.get("input") or {},
         "analysis": runtime.get("analysis") or {},
+        "publish_detail": runtime.get("publish") or {},
     }
     if stale:
-        # Keep the numbers but mark them: unlike the board section these are our own files,
-        # and a reader benefits from seeing what the last value was. The certainty is what
-        # stops them being read as current.
-        section["stale_data"] = True
+        # Keep the numbers but mark them: a reader benefits from seeing what the last value
+        # was, and the certainty is what stops them being read as current.
+        section["historical"] = True
     return section
 
 
-def _perception_section(state: Optional[dict], now: float) -> dict:
+def _perception_section(state: Optional[dict], error: str, now: float) -> dict:
     """Bay states, as published. Not a second opinion - the same numbers, summarised."""
     if state is None:
         return {
             "certainty": "unknown",
             "source": "",
             "age_s": None,
-            "reason": "no state document",
-            "counts": {}, "all_unknown_reason": "",
+            "reason": f"no usable state document ({error})",
+            "counts": {}, "all_unknown_reason": "", "historical": False,
         }
-    spots = state.get("spots") or {}
+    spots = state.get("spots")
+    if not isinstance(spots, dict):
+        return {
+            "certainty": "invalid",
+            "source": "out/parking_state.json",
+            "age_s": _age(now, state.get("timestamp")),
+            "reason": f"the state document has no usable 'spots' object "
+                      f"({type(spots).__name__})",
+            "counts": {}, "all_unknown_reason": "", "historical": False,
+        }
     counts = {"EMPTY": 0, "OCCUPIED": 0, "UNKNOWN": 0, "other": 0}
     reason = ""
     for spot in spots.values():
@@ -246,53 +458,82 @@ def _perception_section(state: Optional[dict], now: float) -> dict:
         else:
             counts["other"] += 1
         if not reason and name == "UNKNOWN":
-            reason = spot.get("reason") or ""
+            candidate = spot.get("reason")
+            if isinstance(candidate, str):
+                reason = candidate
     total = sum(counts.values())
+    age = _age(now, state.get("timestamp"))
+    stale = age is None or age > STATE_STALE_S
     return {
-        "certainty": "observed",
+        # Read, but maybe old. `historical` says which, and the chains ignore historical.
+        "certainty": "stale" if stale else "observed",
         "source": "out/parking_state.json",
-        "age_s": _age(now, state.get("timestamp")),
-        "reason": "",
+        "age_s": age,
+        "reason": (f"the state document is {'of unknown age' if age is None else f'{age:.0f}s old'}"
+                   if stale else ""),
         "counts": counts,
         "total": total,
+        "historical": bool(stale),
         # "Every bay unknown" is a distinct outcome, never a footnote: it is the case where
         # everything is working and nothing is being perceived.
         "all_unknown_reason": reason if total and counts["UNKNOWN"] == total else "",
-        "vehicle": state.get("vehicle") or {},
+        "vehicle": state.get("vehicle") if isinstance(state.get("vehicle"), dict) else {},
     }
 
 
 def _publish_section(runtime: Optional[dict], state: Optional[dict],
                      map_doc: Optional[dict], route_doc: Optional[dict],
                      now: float) -> dict:
-    publish = (runtime or {}).get("publish") or {}
+    detail = (runtime or {}).get("publish") if isinstance((runtime or {}).get("publish"), dict) else {}
     route_ok = bool(route_doc)
     target = (route_doc or {}).get("target_spot") if route_ok else None
+    state_age = _age(now, (state or {}).get("timestamp")) if state else None
+    runtime_age = _age(now, (runtime or {}).get("published_at")) if runtime else None
+    runtime_stale = runtime_age is None or runtime_age > RUNTIME_STALE_S
+
+    # A stale runtime document cannot tell us that publishing is healthy *now*. Its last
+    # verdict is kept as history and the section says so, rather than reporting "ok" from a
+    # file nobody has updated for a minute.
+    write_ok = detail.get("ok")
+    if runtime_stale:
+        certainty = "stale"
+        write_ok = None if write_ok is not None else write_ok
+    else:
+        certainty = "observed"
     return {
-        "certainty": "observed" if runtime else "unknown",
+        "certainty": certainty,
         "source": "out/parking_state.json + out/runtime_diag.json",
-        "age_s": _age(now, (runtime or {}).get("published_at")),
-        "reason": publish.get("error") or "",
+        "age_s": runtime_age,
+        "reason": detail.get("error") if detail.get("error") else
+                  (f"the runtime document is {'of unknown age' if runtime_age is None else f'{runtime_age:.0f}s old'}"
+                   if runtime_stale else ""),
         "last_state_write_at": (state or {}).get("timestamp"),
-        "state_document_age_s": _age(now, (state or {}).get("timestamp")),
+        "state_document_age_s": state_age,
+        "state_document_current": bool(state_age is not None and state_age <= STATE_STALE_S),
         "map_present": bool(map_doc),
         "route_present": route_ok,
         "route_target": target,
         "route_ok": bool((route_doc or {}).get("ok")) if route_ok else None,
-        "write_ok": publish.get("ok"),
-        "write_failures": publish.get("write_failures", 0),
+        "write_ok": write_ok,
+        "write_failures": detail.get("write_failures", 0),
+        "write_ok_historical": detail.get("ok") if runtime_stale else None,
+        "historical": bool(runtime_stale),
     }
 
 
 def _events_section(events, now: float) -> dict:
     if events is None:
         return {"certainty": "unknown", "source": "", "age_s": None,
-                "reason": "no event log", "recent": [], "state": {}}
+                "reason": "no event log", "recent": [], "state": {}, "count": 0}
+    state = events.state()
+    recent = events.events(20)
     return {
         "certainty": "observed",
         "source": getattr(events, "path", "") or "",
+        "age_s": _age(now, getattr(events, "generated_at", None)),
         "reason": "",
-        "state": events.state(),
-        "recent": events.events(20),
+        "state": state,
+        "recent": recent,
         "count": len(events),
+        "sources": getattr(events, "source_counts", lambda: {})(),
     }

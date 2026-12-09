@@ -400,6 +400,12 @@ TOOL_GROUPS = (
          "python tools/tests/test_rfid_presence.py", "无", False),
         ("tools/tests/urlhost_test.c", "板子 URL 主机名解析的 C 单测",
          "bash tools/tests/run.sh", "C 编译器", False),
+        ("tools/tests/led_diag_state_test.c", "灯带诊断状态机的生产者级测试：逐阶段、路由独立、"
+                                              "RMT 结果、目标像素",
+         "bash tools/tests/run.sh", "C 编译器", False),
+        ("tools/tests/diag_document_test.py", "板子 /api/diag 文档的真实 JSON 解析与语义检查"
+                                              "（只查平衡不够）",
+         "python3 tools/tests/diag_document_test.py", "C 编译器 + python3", False),
     )),
 )
 
@@ -806,7 +812,8 @@ MAG_BASELINE_PATH = os.path.join(ROOT, "data", "mag_baseline.json")
 RFID_TOOL_DIR = os.path.abspath(os.path.join(ROOT, "..", "tools", "rfid"))
 DIAG_PATH = "/api/diag"
 RUNTIME_PATH = os.path.join(ROOT, "out", "runtime_diag.json")
-EVENTS_PATH = os.path.join(ROOT, "out", "events.json")
+EVENTS_PATH = os.path.join(ROOT, "out", "events.json")          # written by main.py
+BOARD_EVENTS_PATH = os.path.join(ROOT, "out", "events_board.json")  # written by serve.py
 QR_PATH = "/api/qr"
 GO_PATH = "/go"
 NAV_PATH = "/web/navigation.html"
@@ -882,6 +889,18 @@ def _http_json(url, timeout=2.0):
         return None
 
 
+def _board_address() -> str:
+    """Where the board is *now*. Re-read every call: the address comes from DHCP.
+
+    Uses the same discovery as every other tool in this tree - run/camera.txt, which
+    --source and tools/camera_watch.sh both maintain - rather than caching a value resolved
+    at startup. A cached address is how a console ends up asking a host nobody is listening
+    on, and how a board that returns on a new address inherits the old one's readings.
+    """
+    host, _source = board_address()
+    return host
+
+
 def _find_board():
     """Same discovery the other tools use: run/camera.txt first, then the usual address."""
     cache = os.path.join(os.path.dirname(ROOT), "run", "camera.txt")
@@ -907,6 +926,58 @@ def _load_mapping():
     return mapping
 
 
+def observe_board(server, observation: dict) -> None:
+    """Record what a board poll learned, as transitions, into this server's own log.
+
+    A module-level function rather than a handler method because the observer outlives any
+    single request: it is a callback the poller holds for the life of the server, and a bound
+    method of a handler instance would be bound to an object that no longer exists.
+
+    The server is the only component that talks to the board, so it is the only one that can
+    say whether the board is reachable, whether its LED fetch succeeded, and whether the
+    Beacon count moved. Recording it here - not in the page - is what makes an outage that
+    happened while the tab was closed still visible afterwards.
+    """
+    sources = getattr(server, "diag_sources", None) or {}
+    recorder = sources.get("recorder")
+    if recorder is None:
+        return
+    written = []
+    written += recorder.note_many([(
+        "board_link",
+        "reachable" if observation.get("ok") else "unreachable",
+        observation.get("invalid") or observation.get("error") or "",
+    )])
+    if observation.get("ok"):
+        fetch = observation.get("led_fetch")
+        if fetch:
+            written += recorder.note_many([(
+                "led_fetch",
+                "ok" if fetch == "ok" else "failed",
+                "" if fetch == "ok" else f"led fetch stage: {fetch}",
+            )])
+        mode = observation.get("led_mode")
+        if mode:
+            written += recorder.note_many([(
+                "led_mode",
+                "business" if mode == "business" else "dark",
+                "" if mode == "business" else f"led mode: {mode}",
+            )])
+        count = observation.get("beacon_count")
+        if count is not None:
+            written += recorder.note_many([(
+                "beacon",
+                "heard" if count else "silent",
+                "" if count else "the board has never received a beacon",
+            )])
+    for event in written:
+        sys.stderr.write("  event %s: %s -> %s%s\n" % (
+            event["source"], event["from"], event["to"],
+            f"  ({event['reason']})" if event["reason"] else ""))
+    if written:
+        recorder.flush()
+
+
 class Handler(SimpleHTTPRequestHandler):
     """Static files, plus /api/route. Paths are set on the class by serve()."""
 
@@ -915,6 +986,7 @@ class Handler(SimpleHTTPRequestHandler):
     route_path = os.path.join(ROOT, "out", "route.json")
     runtime_path = RUNTIME_PATH
     events_path = EVENTS_PATH
+    board_events_path = BOARD_EVENTS_PATH
 
     # No caching anywhere: the page polls the state and the route, and a cached contract would
     # be the one thing worse than a stale one - a stale one you cannot tell is stale.
@@ -1013,21 +1085,39 @@ class Handler(SimpleHTTPRequestHandler):
             map_path=self.map_path,
             route_path=self.route_path,
             board=sources["board"],
-            events=sources["events"] if sources["events_loaded"] else None,
+            events=sources["events"],
         )
 
     def _diag_sources(self) -> dict:
-        """Created once per server: one board poller, one event log, shared by every caller."""
-        if getattr(self.server, "diag_sources", None) is None:
-            board_host, _source = board_address()
-            poller = diagnostics.BoardPoller(board_host)
-            log = events_module.EventLog(self.events_path)
-            self.server.diag_sources = {
-                "board": poller,
-                "events": log,
-                "events_loaded": os.path.exists(self.events_path),
-            }
-        return self.server.diag_sources
+        """One poller and one read-only event view, per server, shared by every request.
+
+        Created under a lock: two requests arriving together used to be able to build two
+        pollers, which defeats the single-flight budget entirely - each would have its own
+        "last request" and the board would be asked twice.
+
+        The event view is read-only and reads the files on every request. The server is not
+        an event owner (see events.OWNERS); it merges what the owners wrote, so events that
+        happen after startup are visible instead of the snapshot taken at boot.
+        """
+        lock = getattr(self.server, "diag_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self.server.diag_lock = lock
+        with lock:
+            if getattr(self.server, "diag_sources", None) is None:
+                board_events = self.board_events_path
+                recorder = events_module.EventLog(board_events)
+                poller = diagnostics.BoardPoller(
+                    _board_address(),
+                    resolve=_board_address,
+                    observer=lambda observation: observe_board(self.server, observation),
+                )
+                self.server.diag_sources = {
+                    "board": poller,
+                    "events": events_module.MergedEvents([self.events_path, board_events]),
+                    "recorder": recorder,
+                }
+            return self.server.diag_sources
 
     def _overview(self) -> None:
         """Vision, magnetometer and RFID in one document, each with its own freshness."""
@@ -1197,7 +1287,7 @@ def start_lifecycle(state_path: str, route_path: str, period: float = 0.5):
 def serve(port: int = 8010, root: str = ROOT, map_path: str = None,
           state_path: str = None, route_path: str = None,
           host: str = "127.0.0.1", runtime_path: str = None,
-          events_path: str = None) -> ThreadingHTTPServer:
+          events_path: str = None, board_events_path: str = None) -> ThreadingHTTPServer:
     """Build the server without starting it, so a test can drive it on a random port."""
     handler = type("BoundHandler", (Handler,), {
         "map_path": map_path or Handler.map_path,
@@ -1205,6 +1295,7 @@ def serve(port: int = 8010, root: str = ROOT, map_path: str = None,
         "route_path": route_path or Handler.route_path,
         "runtime_path": runtime_path or Handler.runtime_path,
         "events_path": events_path or Handler.events_path,
+        "board_events_path": board_events_path or Handler.board_events_path,
     })
     return ThreadingHTTPServer((host, port),
                                lambda *a, **kw: handler(*a, directory=root, **kw))

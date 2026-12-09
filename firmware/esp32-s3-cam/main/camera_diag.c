@@ -137,6 +137,28 @@ void camera_diag_edges(uint32_t *rising, uint32_t *intervals, uint64_t *total_us
     portEXIT_CRITICAL(&edge_mux);
 }
 
+camera_diag_vsync_t camera_diag_vsync(void)
+{
+    camera_diag_vsync_t out = { .measured = 0 };
+    portENTER_CRITICAL(&edge_mux);
+    out.rising = edges.rising;
+    out.falling = edges.falling;
+    out.intervals = edges.intervals;
+    out.total_us = edges.total_us;
+    out.min_us = edges.min_us;
+    out.max_us = edges.max_us;
+    portEXIT_CRITICAL(&edge_mux);
+    /*
+     * "measured" is declared by the patch, not by the counters: without the driver tap the
+     * counters are structurally zero, and a zero average is not a reading of zero - it is no
+     * reading. The build defines CAM_DIAG_PATCHED in exactly that case.
+     */
+#if defined(CAM_DIAG_PATCHED)
+    out.measured = 1;
+#endif
+    return out;
+}
+
 esp_err_t camera_diag_register(httpd_handle_t server)
 {
     const httpd_uri_t uri = {.uri="/api/camera-diag", .method=HTTP_GET, .handler=diagnostic_handler};

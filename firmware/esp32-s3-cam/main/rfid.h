@@ -53,3 +53,28 @@ uint32_t rfid_frames_rx(void);
 uint32_t rfid_notifications(void);
 uint32_t rfid_bytes_rx(void);
 bool rfid_port_stats(int port, rfid_port_stat_t *out);   /* port = 1..4 */
+
+/*
+ * The reader's current state, as opposed to its history.
+ *
+ * Cumulative counters answer "how has it been doing"; a diagnosis needs "is it working now".
+ * A reader that has timed out 5000 times since boot and answered every round for the last ten
+ * seconds is healthy, and dividing the totals cannot tell you that. So the last round's outcome
+ * and how long ago it was are exposed, and the cumulative numbers ride along as background.
+ *
+ *   polls            rounds actually started
+ *   last_round       outcome of the most recent round: "ok" / "timeout" / "select" / "never"
+ *   last_round_age_ms  time since that round, monotonic, -1 = never
+ *   tags             how many tags are in the field right now
+ */
+typedef struct {
+    uint32_t polls;
+    uint32_t errors;              /* cumulative; history, not health */
+    const char *last_round;
+    int64_t last_round_age_ms;
+    int last_round_ok;            /* -1 never, 0 the last round failed, 1 it succeeded */
+    int tags;
+    int ports_with_select_failures;
+} rfid_health_t;
+
+void rfid_health(rfid_health_t *out);

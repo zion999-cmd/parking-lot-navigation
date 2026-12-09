@@ -1,5 +1,7 @@
 #include "led.h"
 
+#include "led_diag_state.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,27 +149,10 @@ typedef enum {
     LED_OK,
 } led_status_t;
 
-/* Which stage the last poll reached. The order is the order of the checks in the task. */
-typedef enum {
-    FETCH_NEVER = 0,   /* the task has not run a poll yet */
-    FETCH_OK,          /* fetched, parsed, and a frame was built */
-    FETCH_HTTP,        /* the request failed or returned a non-200 */
-    FETCH_JSON,        /* body arrived but was not JSON */
-    FETCH_SPOTS,       /* JSON, but no "spots" object */
-    FETCH_STALE,       /* the document is not changing any more */
-    FETCH_NO_DATA,     /* Wi-Fi is down, so nothing was asked */
-    FETCH_DISABLED,    /* LED_ORDER is empty; the task refuses to draw anything */
-} fetch_stage_t;
-
-/* What the strip is being told to show, as opposed to how the fetch went. */
-typedef enum {
-    MODE_DISABLED = 0,     /* not running */
-    MODE_STALE,            /* dark because the document is unusable or not moving */
-    MODE_DARK_UNKNOWN,     /* the document is fresh, but every bay says something unknown */
-    MODE_BUSINESS,         /* bay colours */
-} led_mode_t;
-
 static volatile led_status_t s_status = LED_DISABLED;
+
+/* Defined with the rest of the diagnostic setters, below; used by led_show() near the top. */
+static void led_diag_rmt(int ok);
 
 /*
  * Counters for /api/diag.
@@ -184,30 +169,11 @@ static volatile led_status_t s_status = LED_DISABLED;
  * and read from the HTTP task, neither of them in an ISR, and 0.5 s is not a hot path.
  */
 static SemaphoreHandle_t s_diag_lock;
-static struct {
-    fetch_stage_t fetch;
-    int http_code;
-    int64_t last_attempt_us;
-    int64_t last_fetch_ok_us;
-    int64_t last_parse_ok_us;
-    int64_t document_ts;
-    led_mode_t mode;
-    int bays_known, bays_empty, bays_occupied, bays_other;
-    bool transmit_ok;
-    char url[192];
-} s_diag = {
-    .fetch = FETCH_NEVER,
-    .last_attempt_us = -1,
-    .last_fetch_ok_us = -1,
-    .last_parse_ok_us = -1,
-    .document_ts = -1,
-    .mode = MODE_DISABLED,
-    .transmit_ok = true,
-};
 
-/* ------------------------------------------------------------------------- */
-/* Hardware                                                                   */
-/* ------------------------------------------------------------------------- */
+/* The diagnostic bookkeeping lives in led_diag_state.c so a host test can drive it through
+ * the exact failure sequences without a board. This file only acquires the mutex and supplies
+ * esp_timer_get_time(). */
+static led_diag_state_t s_diag;
 
 static bool led_init_hw(void)
 {
@@ -265,11 +231,10 @@ static void led_show(void)
         if (!reported) {
             ESP_LOGW(TAG, "strip transmit failed (%s) - colours will not update", esp_err_to_name(err));
             reported = true;
-            if (s_diag_lock != NULL) {
-                xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-                s_diag.transmit_ok = false;
-                xSemaphoreGive(s_diag_lock);
-            }
+            /* Recorded at the wire. The caller must never overwrite this with its own
+             * opinion of how the frame went: a frame that was built correctly and never
+             * transmitted was not shown. */
+            led_diag_rmt(0);
         }
         return;
     }
@@ -277,6 +242,7 @@ static void led_show(void)
         ESP_LOGI(TAG, "strip is transmitting again");
         reported = false;
     }
+            led_diag_rmt(1);
     esp_rom_delay_us(RESET_US);
 
     for (int i = 0; i < CONFIG_LED_COUNT; i++) {
@@ -347,24 +313,116 @@ static int parse_order(void)
 /* Polling                                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* Record which stage the last poll reached. Called from the LED task only. */
-static void led_diag_stage(fetch_stage_t stage, int http_code)
+/* ------------------------------------------------------------------------- */
+/* Diagnostics: thin wrappers over led_diag_state                            */
+/* ------------------------------------------------------------------------- */
+/*
+ * Each wrapper takes the lock, supplies the monotonic clock, and delegates. The 500 ms poll
+ * does this a handful of times per pass, so a mutex is cheaper than a critical section and
+ * safer than a bare write shared with the HTTP task.
+ */
+static void led_diag_begin(const char *state_url, const char *route_url)
 {
-    if (s_diag_lock == NULL) {
-        return;
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
     }
-    int64_t now = esp_timer_get_time();
-    xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-    s_diag.fetch = stage;
-    s_diag.http_code = http_code;
-    if (stage == FETCH_OK) {
-        s_diag.last_fetch_ok_us = now;
-        s_diag.last_parse_ok_us = now;
+    led_diag_state_begin(&s_diag, esp_timer_get_time(), state_url, route_url);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
     }
-    xSemaphoreGive(s_diag_lock);
 }
 
-static bool fetch_document(const char *url, char *body, size_t cap, size_t *out_len)
+static void led_diag_http(int ok, int status)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_http(&s_diag, esp_timer_get_time(), ok, status);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_json(int ok)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_json(&s_diag, esp_timer_get_time(), ok);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_spots(int ok)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_spots(&s_diag, esp_timer_get_time(), ok);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_fresh(int ok)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_fresh(&s_diag, ok);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_document_ts(int64_t ts)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_document_ts(&s_diag, esp_timer_get_time(), ts);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_route(int http_ok, int route_ok)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_route(&s_diag, http_ok, route_ok);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_output(int mode, int known, int empty, int occupied,
+                            int unknown, int navigation)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_output(&s_diag, mode, known, empty, occupied, unknown, navigation);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static void led_diag_rmt(int ok)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_rmt(&s_diag, ok);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
+static bool fetch_document(const char *url, char *body, size_t cap, size_t *out_len,
+                           int *http_status_out)
 {
     esp_http_client_config_t cfg = {};
     cfg.url = url;
@@ -424,8 +482,8 @@ static bool fetch_document(const char *url, char *body, size_t cap, size_t *out_
     /* Diagnostics only. The return value is unchanged, so no caller behaves
      * differently; this exists so "why is the strip black" has an answer that
      * names the stage rather than guessing at it. */
-    if (!ok) {
-        led_diag_stage(FETCH_HTTP, http_status);
+    if (http_status_out != NULL) {
+        *http_status_out = http_status;
     }
     return ok;
 }
@@ -446,7 +504,14 @@ static bool fetch_target(char *route_buf, char *out, size_t out_len)
     discovery_url(CONFIG_LED_ROUTE_URL, route_url, sizeof(route_url));
 
     size_t len = 0;
-    if (!fetch_document(route_url, route_buf, ROUTE_BODY_MAX, &len)) {
+    int route_http = 0;
+    if (!fetch_document(route_url, route_buf, ROUTE_BODY_MAX, &len, &route_http)) {
+        /*
+         * Recorded under "route", never under the state document: two requests, two
+         * answers. "The state document arrived but the route did not" is a real state and
+         * must stay readable as one.
+         */
+        led_diag_route(0, 0);
         if (failures++ == 0 || failures % 20 == 0) {
             ESP_LOGW(TAG, "no route document (%d in a row) - showing no target", failures);
         }
@@ -457,6 +522,7 @@ static bool fetch_target(char *route_buf, char *out, size_t out_len)
     cJSON *root = cJSON_ParseWithLength(route_buf, len);
     if (root == NULL) {
         ESP_LOGW(TAG, "route document is not valid JSON (%u bytes)", (unsigned)len);
+        led_diag_route(1, 0);
         return false;
     }
 
@@ -476,6 +542,7 @@ static bool fetch_target(char *route_buf, char *out, size_t out_len)
         ok = true;
     }
 
+    led_diag_route(1, 1);
     cJSON_Delete(root);
     return ok;
 }
@@ -492,12 +559,12 @@ static bool fetch_target(char *route_buf, char *out, size_t out_len)
  */
 /* Counts per state, filled by build_frame on the way past. Diagnostics only: no decision
  * in build_frame reads these, and the colours are identical whether or not they are kept. */
-static struct { int empty, occupied, unknown; } s_counts;
+static struct { int empty, occupied, unknown, navigation; } s_counts;
 
 static int build_frame(const cJSON *spots, const char *target)
 {
     int found = 0;
-    s_counts.empty = s_counts.occupied = s_counts.unknown = 0;
+    s_counts.empty = s_counts.occupied = s_counts.unknown = s_counts.navigation = 0;
 
     for (int i = 0; i < CONFIG_LED_COUNT; i++) {
         bay_state_t state = BAY_UNKNOWN;
@@ -733,12 +800,7 @@ static void led_task(void *arg)
         ESP_LOGE(TAG, "LED_ORDER is empty: %d pixels have no bay, strip stays dark "
                       "(set it in menuconfig to show bay state)", CONFIG_LED_COUNT);
         s_status = LED_DISABLED;
-        if (s_diag_lock != NULL) {
-            xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-            s_diag.fetch = FETCH_DISABLED;
-            s_diag.mode = MODE_DISABLED;
-            xSemaphoreGive(s_diag_lock);
-        }
+        led_diag_output(LED_MODE_DISABLED, 0, 0, 0, 0, 0);
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(10000));
         }
@@ -775,12 +837,10 @@ static void led_task(void *arg)
                 is_dark = true;
             }
             s_status = LED_NO_DATA;
-            if (s_diag_lock != NULL) {
-                xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-                s_diag.fetch = FETCH_NO_DATA;
-                s_diag.mode = MODE_STALE;
-                xSemaphoreGive(s_diag_lock);
-            }
+            /* Nothing was asked, so the pipeline is reset rather than left holding the
+             * previous pass's answers: "we could not ask" is not "the fetch failed". */
+            led_diag_begin(NULL, NULL);
+            led_diag_output(LED_MODE_STALE, 0, 0, 0, 0, 0);
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -793,17 +853,18 @@ static void led_task(void *arg)
         char state_url[192];
         discovery_url(CONFIG_LED_STATE_URL, state_url, sizeof(state_url));
 
-        /* Diagnostics only: the URL that is actually in effect, which is the discovered
-         * one when a beacon is live and the compiled-in one otherwise. */
-        if (s_diag_lock != NULL) {
-            xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-            snprintf(s_diag.url, sizeof(s_diag.url), "%s", state_url);
-            s_diag.last_attempt_us = esp_timer_get_time();
-            xSemaphoreGive(s_diag_lock);
-        }
+        /* The route document is a different request to a different URL, and diagnosing the
+         * strip needs to know which of the two failed - a missing route only costs the yellow
+         * target, a missing state document costs everything. */
+        char route_url[192] = "";
+        discovery_url(CONFIG_LED_ROUTE_URL, route_url, sizeof(route_url));
+
+        led_diag_begin(state_url, route_url);
 
         size_t len = 0;
-        bool ok = fetch_document(state_url, body, STATE_BODY_MAX, &len);
+        int state_http = 0;
+        bool ok = fetch_document(state_url, body, STATE_BODY_MAX, &len, &state_http);
+        led_diag_http(ok, state_http);
 
         cJSON *root = NULL;
         const cJSON *spots = NULL;
@@ -813,7 +874,9 @@ static void led_task(void *arg)
             if (root == NULL) {
                 ESP_LOGW(TAG, "state document is not valid JSON (%u bytes)", (unsigned)len);
                 ok = false;
-                led_diag_stage(FETCH_JSON, 200);
+                led_diag_json(0);
+            } else {
+                led_diag_json(1);
             }
         }
         if (ok) {
@@ -821,7 +884,9 @@ static void led_task(void *arg)
             if (!cJSON_IsObject(spots)) {
                 ESP_LOGW(TAG, "state document has no \"spots\" object");
                 ok = false;
-                led_diag_stage(FETCH_SPOTS, 200);
+                led_diag_spots(0);
+            } else {
+                led_diag_spots(1);
             }
         }
 
@@ -846,15 +911,14 @@ static void led_task(void *arg)
                              CONFIG_LED_STATE_STALE_MS);
                 }
                 ok = false;
-                led_diag_stage(FETCH_STALE, 200);
             }
             if (cJSON_IsNumber(jts)) {
-                if (s_diag_lock != NULL) {
-                    xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-                    s_diag.document_ts = (int64_t)jts->valuedouble;
-                    xSemaphoreGive(s_diag_lock);
-                }
+                /* The raw number, plus when *our* monotonic clock saw it change. It is
+                 * never subtracted from our wall clock to call the difference an age: the
+                 * PC that wrote it and this board share no synchronised time base. */
+                led_diag_document_ts((int64_t)jts->valuedouble);
             }
+            led_diag_fresh(ok ? 1 : 0);
         }
 
         if (!ok) {
@@ -864,11 +928,13 @@ static void led_task(void *arg)
              * is the same lie as reporting UNKNOWN as EMPTY.
              */
             failures++;
-            if (s_diag_lock != NULL && s_diag.fetch != FETCH_JSON && s_diag.fetch != FETCH_SPOTS) {
-                xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-                s_diag.mode = MODE_STALE;
-                xSemaphoreGive(s_diag_lock);
-            }
+            /*
+             * Whatever the reason, this pass drew a dark frame. The old code only set the
+             * mode for some failure kinds, so a JSON or spots failure left the previous
+             * "business" mode in place and the strip reported colours while showing black.
+             * The mode now follows the frame that was actually sent.
+             */
+            led_diag_output(LED_MODE_STALE, 0, 0, 0, 0, 0);
             if (!is_dark) {
                 frame_all_dark();
                 led_show();
@@ -905,23 +971,16 @@ static void led_task(void *arg)
             is_dark = false;
 
             /*
-             * "A fresh document in which every bay is unknown" is a distinct outcome, not a
-             * footnote: it is the one case where the strip is black while the fetch is
-             * perfectly healthy, which is exactly what "why is it black" needs to be able to
-             * say. Counted on the way past, never used to decide a colour.
+             * The mode describes the frame that was just built and sent - not the fetch.
+             * A fresh document in which every bay is unknown is a distinct outcome (black,
+             * with a healthy fetch); so is all-unknown *with* a navigation target, which is
+             * not black at all because the target pixel is yellow. Counting the target is
+             * what stops that being reported as "dark".
              */
-            if (s_diag_lock != NULL) {
-                xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-                s_diag.bays_known = found;
-                s_diag.bays_empty = s_counts.empty;
-                s_diag.bays_occupied = s_counts.occupied;
-                s_diag.bays_other = s_counts.unknown;
-                s_diag.mode = (s_counts.empty + s_counts.occupied == 0)
-                                  ? MODE_DARK_UNKNOWN : MODE_BUSINESS;
-                s_diag.transmit_ok = true;
-                xSemaphoreGive(s_diag_lock);
-            }
-            led_diag_stage(FETCH_OK, 200);
+            int lit = s_counts.empty + s_counts.occupied + s_counts.navigation;
+            led_diag_output(lit == 0 ? LED_MODE_DARK_UNKNOWN : LED_MODE_BUSINESS,
+                            found, s_counts.empty, s_counts.occupied,
+                            s_counts.unknown, s_counts.navigation);
             log_changes();
             log_bays_found(found);
             s_status = LED_OK;
@@ -994,24 +1053,6 @@ const char *led_status(void)
 /* Diagnostics                                                                */
 /* ------------------------------------------------------------------------- */
 
-static const char *const FETCH_NAME[] = {
-    [FETCH_NEVER]    = "never",
-    [FETCH_OK]       = "ok",
-    [FETCH_HTTP]     = "http",
-    [FETCH_JSON]     = "json",
-    [FETCH_SPOTS]    = "spots",
-    [FETCH_STALE]    = "stale",
-    [FETCH_NO_DATA]  = "no-data",
-    [FETCH_DISABLED] = "disabled",
-};
-
-static const char *const MODE_NAME[] = {
-    [MODE_DISABLED]     = "disabled",
-    [MODE_STALE]        = "dark-stale",
-    [MODE_DARK_UNKNOWN] = "dark-unknown",
-    [MODE_BUSINESS]     = "business",
-};
-
 void led_diag(led_diag_t *out)
 {
     if (out == NULL) {
@@ -1019,89 +1060,39 @@ void led_diag(led_diag_t *out)
     }
     memset(out, 0, sizeof(*out));
     out->status = led_status();
-    out->last_attempt_ms = -1;
-    out->last_fetch_ok_ms = -1;
-    out->last_parse_ok_ms = -1;
-    out->document_ts = -1;
-    out->document_age_ms = -1;
-    out->fetch = "never";
-    out->mode = "disabled";
-    out->blank_reason = "";
 
-    if (s_diag_lock == NULL) {
-        return;
+    led_diag_out_t copy;
+    memset(&copy, 0, sizeof(copy));
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_read(&s_diag, esp_timer_get_time(), &copy);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
     }
 
-    xSemaphoreTake(s_diag_lock, portMAX_DELAY);
-    int64_t now = esp_timer_get_time();
-    fetch_stage_t stage = s_diag.fetch;
-    led_mode_t mode = s_diag.mode;
-    out->fetch = (stage < sizeof(FETCH_NAME) / sizeof(FETCH_NAME[0]) && FETCH_NAME[stage] != NULL)
-                     ? FETCH_NAME[stage] : "?";
-    out->mode = (mode < sizeof(MODE_NAME) / sizeof(MODE_NAME[0]) && MODE_NAME[mode] != NULL)
-                    ? MODE_NAME[mode] : "?";
-    out->http_code = s_diag.http_code;
-    if (s_diag.last_attempt_us >= 0) {
-        out->last_attempt_ms = (now - s_diag.last_attempt_us) / 1000;
-    }
-    if (s_diag.last_fetch_ok_us >= 0) {
-        out->last_fetch_ok_ms = (now - s_diag.last_fetch_ok_us) / 1000;
-    }
-    if (s_diag.last_parse_ok_us >= 0) {
-        out->last_parse_ok_ms = (now - s_diag.last_parse_ok_us) / 1000;
-    }
-    out->document_ts = s_diag.document_ts;
-    out->bays_known = s_diag.bays_known;
-    out->bays_empty = s_diag.bays_empty;
-    out->bays_occupied = s_diag.bays_occupied;
-    out->bays_other = s_diag.bays_other;
-    out->transmit_ok = s_diag.transmit_ok;
-    snprintf(out->url, sizeof(out->url), "%s", s_diag.url);
-    xSemaphoreGive(s_diag_lock);
-
-    /*
-     * document_age_ms is the board's own subtraction: our monotonic now minus the
-     * timestamp the document carried. It mixes two clocks - ours and the PC's - so it is
-     * only meaningful because the protocol is roughly synchronised in practice, and it is
-     * reported as an age rather than used for a decision. Nothing in this module branches
-     * on it; the staleness rule above is based on "the timestamp stopped changing", which
-     * needs no clock at all.
-     */
-    if (out->document_ts > 0) {
-        time_t now_wall = time(NULL);
-        if (now_wall > 0) {
-            out->document_age_ms = (int64_t)(now_wall - (time_t)out->document_ts) * 1000;
-        }
-    }
-
-    /* Why it is dark, when it is. Derived here so the page does not have to re-infer it
-     * from six fields - and derived from the same numbers that are reported, so the two
-     * cannot disagree. */
-    switch (mode) {
-    case MODE_DISABLED:
-        out->blank_reason = "LED_ORDER is empty or the strip never started";
-        break;
-    case MODE_STALE:
-        if (stage == FETCH_NO_DATA) {
-            out->blank_reason = "Wi-Fi is down, so no document was fetched";
-        } else if (stage == FETCH_HTTP) {
-            out->blank_reason = "the state document could not be fetched";
-        } else if (stage == FETCH_JSON) {
-            out->blank_reason = "the state document is not valid JSON";
-        } else if (stage == FETCH_SPOTS) {
-            out->blank_reason = "the state document has no \"spots\" object";
-        } else if (stage == FETCH_STALE) {
-            out->blank_reason = "the state document stopped changing";
-        } else {
-            out->blank_reason = "no fresh state";
-        }
-        break;
-    case MODE_DARK_UNKNOWN:
-        out->blank_reason = "the document is fresh but every bay reports something other "
-                            "than EMPTY/OCCUPIED";
-        break;
-    default:
-        out->blank_reason = "";
-        break;
-    }
+    out->http_ok = copy.http_ok;
+    out->http_code = copy.http_code;
+    out->json_ok = copy.json_ok;
+    out->spots_ok = copy.spots_ok;
+    out->fresh_ok = copy.fresh_ok;
+    out->route_http_ok = copy.route_http_ok;
+    out->route_ok = copy.route_ok;
+    out->last_attempt_ms = copy.last_attempt_ms;
+    out->last_http_ok_ms = copy.last_http_ok_ms;
+    out->last_json_ok_ms = copy.last_json_ok_ms;
+    out->last_spots_ok_ms = copy.last_spots_ok_ms;
+    out->document_ts_changed_ms = copy.document_ts_changed_ms;
+    out->document_ts = copy.document_ts;
+    out->mode = copy.mode;
+    out->blank_reason = copy.blank_reason;
+    out->bays_known = copy.bays_known;
+    out->bays_empty = copy.bays_empty;
+    out->bays_occupied = copy.bays_occupied;
+    out->bays_unknown = copy.bays_unknown;
+    out->bays_navigation = copy.bays_navigation;
+    out->rmt_ok = copy.rmt_ok;
+    out->rmt_failures = copy.rmt_failures;
+    snprintf(out->url, sizeof(out->url), "%s", copy.url);
+    snprintf(out->route_url, sizeof(out->route_url), "%s", copy.route_url);
 }

@@ -16,7 +16,7 @@
 static void base(diag_snapshot_t *s)
 {
     memset(s, 0, sizeof(*s));
-    s->firmware = "0.2.87";
+    s->firmware = "0.2.88";
     s->ip = "192.168.3.118";
     s->wifi_state = "connected";
     s->wifi_configured = 1;
@@ -29,32 +29,55 @@ static void base(diag_snapshot_t *s)
     s->beacon_last_age_ms = 900;
     s->beacon_last_changed_age_ms = 55000;
     strcpy(s->beacon_last_from, "192.168.3.102");
+
     s->cam_fps = 27.8f;
     s->cam_frames_sent = 15230;
     s->cam_clients = 1;
     s->cam_vsync_measured = 1;
     s->cam_vsync_rising = 15230;
+    s->cam_vsync_falling = 15230;
     s->cam_vsync_intervals = 15229;
-    s->cam_vsync_min_us = 0;
-    s->cam_vsync_max_us = 35900;
+    s->cam_vsync_total_us = 15229ULL * 35900ULL;
+    s->cam_vsync_min_us = 33000;
+    s->cam_vsync_max_us = 41000;
+
+    /* The state document pipeline, every stage reached and succeeding. */
     s->led_status = "ok";
     strcpy(s->led_url, "http://192.168.3.102:8010/out/parking_state.json");
-    s->led_fetch = "ok";
+    strcpy(s->led_route_url, "http://192.168.3.102:8010/out/route.json");
+    s->led_http_ok = 1;
     s->led_http_code = 200;
-    s->led_last_attempt_age_ms = 120;
-    s->led_last_fetch_ok_age_ms = 120;
-    s->led_last_parse_ok_age_ms = 120;
+    s->led_json_ok = 1;
+    s->led_spots_ok = 1;
+    s->led_fresh_ok = 1;
+    s->led_route_http_ok = 1;
+    s->led_route_ok = 1;
+    s->led_last_attempt_ms = 120;
+    s->led_last_http_ok_ms = 120;
+    s->led_last_json_ok_ms = 120;
+    s->led_last_spots_ok_ms = 120;
+    s->led_doc_ts_changed_ms = 400;
     s->led_mode = "business";
     s->led_blank_reason = "";
-    s->led_transmit_ok = 1;
+    s->led_rmt_ok = 1;
+
     s->gate_state = "closed";
     s->gate_switch_pressed = 0;
     s->gate_switch_debounced = 1;
     s->gate_servo_us = 1100;
+
     s->rfid_state = "no-tag";
-    s->rfid_reads = 8123;
+    s->rfid_last_round = "ok";
+    s->rfid_last_round_ok = 1;
+    s->rfid_last_round_age_ms = 240;
+    s->rfid_polls = 8123;
+    s->rfid_errors = 2;
+
     s->mag_state = "ok";
     s->mag_channels = 4;
+    s->mag_ok_channels = 4;
+    s->mag_failing_channels = 0;
+    s->mag_last_ok_age_ms = 180;
     s->mag_reads = 90012;
     s->mag_errors = 3;
 }
@@ -68,7 +91,6 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "normal";
     if (strcmp(mode, "normal") == 0) {
         s.led_doc_ts = 1796800000;
-        s.led_doc_age_ms = 620;
         s.led_bays_known = 48;
         s.led_bays_empty = 46;
         s.led_bays_occupied = 2;
@@ -77,28 +99,51 @@ int main(int argc, char **argv)
         s.gate_hold_age_ms = 4500;
         s.gate_servo_us = 1900;
         s.rfid_state = "tag-present";
+        s.rfid_tags = 1;
+        s.rfid_tags = 1;
     } else if (strcmp(mode, "dark") == 0) {
         /* The case the section exists for: the fetch is fine and the strip is still black. */
         s.led_doc_ts = 1796800000;
-        s.led_doc_age_ms = 400;
         s.led_mode = "dark-unknown";
-        s.led_blank_reason = "the document is fresh but every bay reports something other "
-                             "than EMPTY/OCCUPIED";
+        s.led_bays_unknown = 48;
+        /* The firmware derives this string in led_diag_state.c; the fixture must say the
+         * same thing or the page is reviewed against text the board never produces. */
+        s.led_blank_reason = "the document is fresh but nothing on it can be drawn: every "
+                             "bay reports something other than EMPTY/OCCUPIED, and there is "
+                             "no navigation target";
         s.led_bays_known = 48;
-        s.led_bays_other = 48;
+        s.led_bays_unknown = 48;
     } else if (strcmp(mode, "unreachable") == 0) {
         s.led_status = "stale";
-        s.led_fetch = "http";
+        s.led_http_ok = 0;
         s.led_http_code = 0;
-        s.led_last_attempt_age_ms = 400;
-        s.led_last_fetch_ok_age_ms = 42000;
-        s.led_last_parse_ok_age_ms = 42000;
+        /* Not reached: the poll failed at the first stage, so the later stages were never
+         * asked. Reporting them as "ok" here would be the exact confusion this fixes. */
+        s.led_json_ok = -1;
+        s.led_spots_ok = -1;
+        s.led_fresh_ok = -1;
+        s.led_route_http_ok = -1;
+        s.led_route_ok = -1;
+        s.led_bays_known = 0;
+        s.led_bays_empty = 0;
+        s.led_bays_occupied = 0;
+        s.led_bays_unknown = 0;
+        s.led_bays_navigation = 0;
+        s.led_last_attempt_ms = 400;
+        s.led_last_http_ok_ms = 42000;
+        s.led_last_json_ok_ms = 42000;
+        s.led_last_spots_ok_ms = 42000;
         s.led_mode = "dark-stale";
-        s.led_blank_reason = "the state document could not be fetched";
+        s.led_blank_reason = "the state document request could not connect";
         s.led_doc_ts = -1;
-        s.led_doc_age_ms = -1;
-        s.rfid_state = "no-data";
+        s.rfid_state = "error";
+        s.rfid_last_round = "timeout";
+        s.rfid_last_round_ok = 0;
+        s.rfid_last_round_age_ms = 300;
         s.mag_state = "error";
+        s.mag_ok_channels = 0;
+        s.mag_failing_channels = 4;
+        s.mag_last_ok_age_ms = -1;
         s.mag_reads = 0;
         s.mag_errors = 120;
         s.beacon_count = 0;

@@ -32,6 +32,8 @@
 #include "gate.h"
 #include "led.h"
 #include "stream.h"
+
+#include <string.h>
 #include "wifi.h"
 
 static const char *TAG = "diag";
@@ -105,36 +107,55 @@ static void fill_snapshot(diag_snapshot_t *s)
     s->cam_frames_sent = stream_frames_sent();
     s->cam_clients = stream_client_count();
 
-    uint32_t rising = 0, intervals = 0;
-    uint64_t total_us = 0;
-    camera_diag_edges(&rising, &intervals, &total_us);
-    s->cam_vsync_rising = rising;
-    s->cam_vsync_intervals = intervals;
-    s->cam_vsync_measured = intervals > 0;
-    /* min/max are not exported; the average is, and it is what a reader wants anyway. */
-    if (intervals > 0) {
-        s->cam_vsync_min_us = 0;
-        s->cam_vsync_max_us = (uint32_t)(total_us / intervals);
-    }
+    /*
+     * Straight from the tap, with nothing reinterpreted. The previous version put the
+     * *average* interval into the max_us field, which reads like data and misleads: a reader
+     * cannot tell a 36 ms maximum from a 36 ms mean. Average is now derived by the formatter
+     * from total/intervals, and min/max are the values the ISR actually kept.
+     */
+    camera_diag_vsync_t vsync = camera_diag_vsync();
+    s->cam_vsync_rising = vsync.rising;
+    s->cam_vsync_falling = vsync.falling;
+    s->cam_vsync_intervals = vsync.intervals;
+    s->cam_vsync_total_us = vsync.total_us;
+    s->cam_vsync_min_us = vsync.min_us;
+    s->cam_vsync_max_us = vsync.max_us;
+    s->cam_vsync_measured = vsync.measured;
+
+    /*
+     * The aggregate endpoint must not touch the detailed probe: /api/camera-diag performs
+     * several SCCB register reads, which is fine for a one-off inspection and wrong for
+     * something a page polls. camera_diag_vsync() only copies counters the ISR keeps.
+     */
+
 
     led_diag_t l;
     led_diag(&l);
     s->led_status = l.status;
-    s->led_fetch = l.fetch;
+    s->led_http_ok = l.http_ok;
     s->led_http_code = l.http_code;
-    s->led_last_attempt_age_ms = l.last_attempt_ms;
-    s->led_last_fetch_ok_age_ms = l.last_fetch_ok_ms;
-    s->led_last_parse_ok_age_ms = l.last_parse_ok_ms;
+    s->led_json_ok = l.json_ok;
+    s->led_spots_ok = l.spots_ok;
+    s->led_fresh_ok = l.fresh_ok;
+    s->led_route_http_ok = l.route_http_ok;
+    s->led_route_ok = l.route_ok;
+    s->led_last_attempt_ms = l.last_attempt_ms;
+    s->led_last_http_ok_ms = l.last_http_ok_ms;
+    s->led_last_json_ok_ms = l.last_json_ok_ms;
+    s->led_last_spots_ok_ms = l.last_spots_ok_ms;
+    s->led_doc_ts_changed_ms = l.document_ts_changed_ms;
     s->led_doc_ts = l.document_ts;
-    s->led_doc_age_ms = l.document_age_ms;
     s->led_mode = l.mode;
     s->led_blank_reason = l.blank_reason;
     s->led_bays_known = l.bays_known;
     s->led_bays_empty = l.bays_empty;
     s->led_bays_occupied = l.bays_occupied;
-    s->led_bays_other = l.bays_other;
-    s->led_transmit_ok = l.transmit_ok;
+    s->led_bays_unknown = l.bays_unknown;
+    s->led_bays_navigation = l.bays_navigation;
+    s->led_rmt_ok = l.rmt_ok;
+    s->led_rmt_failures = l.rmt_failures;
     snprintf(s->led_url, sizeof(s->led_url), "%s", l.url);
+    snprintf(s->led_route_url, sizeof(s->led_route_url), "%s", l.route_url);
 
     gate_diag_t g;
     gate_diag(&g);
@@ -146,74 +167,83 @@ static void fill_snapshot(diag_snapshot_t *s)
     s->gate_ramping = g.ramping;
 
     /*
-     * RFID and magnetometer reuse what the existing endpoints already expose, and add only
-     * what those endpoints cannot say. The distinction the page needs is between "the
-     * reader is working and there is nothing in the field" and "the reader is not working",
-     * so reads and errors are reported separately rather than collapsed into one status -
-     * a reader that returns zero tags and zero errors is healthy, and one with a rising
-     * error count is not.
+     * RFID and magnetometer: current health, then history.
+     *
+     * Both used to be judged from cumulative ratios, which cannot answer "is it working now":
+     * a reader that timed out five thousand times since boot and has answered every round for
+     * the last ten seconds is healthy. The per-round outcome and the per-channel ages are the
+     * current facts; the counters ride along labelled as history.
      */
 #ifdef HAVE_MAG
     {
-        uint8_t count = mag_count();
-        s->mag_channels = (int)count;
+        mag_channel_diag_t channels[8];   /* more than the mux has channels */
+        int n = mag_diag_channels(channels, 8);
+        int ok_count = 0;
+        int failing = 0;
+        int64_t freshest = -1;
         uint32_t reads = 0, errors = 0;
-        int good = 0;
-        for (uint8_t i = 0; i < count; i++) {
-            mag_reading_t r;
-            if (!mag_get(i, &r)) {
-                continue;
+        for (int i = 0; i < n; i++) {
+            reads += channels[i].reads;
+            errors += channels[i].errors;
+            if (strcmp(channels[i].state, "ok") == 0) {
+                ok_count++;
+            } else if (strcmp(channels[i].state, "failing") == 0
+                       || strcmp(channels[i].state, "never") == 0) {
+                failing++;
             }
-            reads += r.reads;
-            errors += r.errors;
-            if (r.ok) {
-                good++;
+            if (channels[i].last_ok_age_ms >= 0 &&
+                (freshest < 0 || channels[i].last_ok_age_ms < freshest)) {
+                freshest = channels[i].last_ok_age_ms;
             }
         }
+        s->mag_channels = n;
+        s->mag_ok_channels = ok_count;
+        s->mag_failing_channels = failing;
+        s->mag_last_ok_age_ms = freshest;
         s->mag_reads = reads;
         s->mag_errors = errors;
-        s->mag_last_read_age_ms = -1;     /* the module keeps no timestamp; say so */
-        if (count == 0) {
+        if (n == 0) {
             s->mag_state = "absent";
-        } else if (good == 0) {
-            s->mag_state = "error";       /* channels exist, none answered */
-        } else if (errors > reads / 4) {
-            s->mag_state = "degraded";    /* more than a quarter of reads failing */
+        } else if (failing == n) {
+            s->mag_state = "error";
+        } else if (failing > 0) {
+            s->mag_state = "degraded";
         } else {
             s->mag_state = "ok";
         }
     }
 #else
     s->mag_state = "absent";
-    s->mag_last_read_age_ms = -1;
+    s->mag_last_ok_age_ms = -1;
 #endif
 
 #ifdef HAVE_RFID
     {
-        s->rfid_reads = rfid_frames_rx();
-        s->rfid_last_read_age_ms = -1;    /* likewise: no timestamp, reported as unknown */
-
-        int tags = rfid_tag_count();
-        uint32_t errors = rfid_errors();
-        uint32_t polls = rfid_polls();
+        rfid_health_t h;
+        rfid_health(&h);
+        s->rfid_polls = h.polls;
+        s->rfid_errors = h.errors;
+        s->rfid_last_round = h.last_round;
+        s->rfid_last_round_ok = h.last_round_ok;
+        s->rfid_last_round_age_ms = h.last_round_age_ms;
+        s->rfid_tags = h.tags;
         /*
-         * Four answers, not two. "No tag in the field" and "the reader is not answering"
-         * look identical from a tag count, and the difference is the whole diagnosis:
-         * one means drive the car, the other means move the reader.
+         * Four answers, not two. "No tag in the field" and "the reader is not answering" look
+         * identical from a tag count, and the difference is the whole diagnosis: one means
+         * drive the car, the other means move the reader.
          */
-        if (polls == 0) {
-            s->rfid_state = "no-data";            /* never polled: not started, or no UART */
-        } else if (errors > 0 && errors >= polls / 2) {
-            s->rfid_state = "error";              /* most polls failed */
-        } else if (tags > 0) {
+        if (h.polls == 0 && h.last_round_ok < 0) {
+            s->rfid_state = "no-data";
+        } else if (h.last_round_ok == 0) {
+            s->rfid_state = "error";
+        } else if (h.tags > 0) {
             s->rfid_state = "tag-present";
         } else {
-            s->rfid_state = "no-tag";             /* healthy reader, empty field */
+            s->rfid_state = "no-tag";
         }
     }
 #else
     s->rfid_state = "absent";
-    s->rfid_last_read_age_ms = -1;
 #endif
 }
 

@@ -10,11 +10,23 @@ add beside. So this is a separate document, and nothing that already existed rea
 
 Why the vision loop writes it rather than the web server measuring it.
 
-Frame counts, decode failures, reconnect reasons and whether the last analysis produced
-anything are facts only this process has. A server asking "are you healthy?" gets an
-opinion; a process publishing its own counters gives numbers. The cost is one small file
-write per update, coalesced to at most twice a second, which is the same trick already used
-for the state document (write on change, not on every frame).
+Frame counts, decode failures, reconnect history and whether the last analysis used a new
+frame are facts only this process has. A server asking "are you healthy?" gets an opinion; a
+process publishing its own counters gives numbers.
+
+The distinction this document exists to keep, and got wrong first time round:
+
+    connection state      from the socket lifecycle in camera.py - NOT from "have we ever
+                          had a frame". A stream that opened and never delivered looks
+                          disconnected if you infer it, and a stream that delivered one frame
+                          and then wedged looks connected. Both are wrong, and the second is
+                          the failure this project actually meets.
+    frames arriving       age of the last decoded frame. Separate from the connection.
+    analysis running      only advanced when a NEW frame was analysed. A loop that keeps
+                          re-analysing the cached frame is not "analysing", it is spinning, and
+                          reporting it as analysis hides a stalled camera.
+    reconnecting now      `last_reconnect_ok` and the attempt counters, not "reconnects > 0".
+                          A counter that has been non-zero since boot says nothing about now.
 
 What it deliberately does not do: derive a single "ok" boolean. The failures this system
 actually has - frames arriving but the camera wedged, analysis running but every bay
@@ -37,6 +49,17 @@ SCHEMA = "p0015.runtime/1"
 MIN_INTERVAL_S = 0.5
 
 
+def _optional_age(now: float, stamp: Optional[float]) -> Optional[float]:
+    """Age of a timestamp, or None when it never happened.
+
+    None is not 0. "No frame has ever arrived" and "a frame arrived 0.000 s ago" are opposite
+    facts, and a JSON number cannot express the difference unless one of them is null.
+    """
+    if not stamp:
+        return None
+    return round(max(now - float(stamp), 0.0), 2)
+
+
 class RuntimeDiagnostics:
     """Collects the loop's counters and publishes them, rate-limited."""
 
@@ -50,18 +73,38 @@ class RuntimeDiagnostics:
         self._last_write = 0.0
         self._write_failures = 0
         self._last_write_error = ""
-        # Analysis side, filled by the loop each iteration.
+
+        # Loop counters. `iterations` counts passes through the loop; `new_frames` counts
+        # passes that had a freshly decoded frame; `cached_frames` counts passes that
+        # analysed the previous frame again because nothing new had arrived.
+        self.iterations = 0
+        self.new_frames = 0
+        self.cached_frames = 0
         self.analyzed = 0
         self.last_analyzed_at = 0.0
+        self.last_new_frame_analyzed_at = 0.0
+
         self.last_error = ""
         self.publish_ok = True
         self.publish_error = ""
 
     # -- facts the loop pushes in -------------------------------------------
 
-    def note_analysis(self, now: Optional[float] = None) -> None:
-        self.analyzed += 1
-        self.last_analyzed_at = now if now is not None else time.time()
+    def note_iteration(self, is_new_frame: bool) -> None:
+        """One pass through the loop.
+
+        `is_new_frame` is what the caller knows: did `read()` hand back a decoded frame, or is
+        this pass re-using the previous one? The analysis counters only advance for the first,
+        which is the point - a spinner is not an analyser.
+        """
+        self.iterations += 1
+        if is_new_frame:
+            self.new_frames += 1
+            self.analyzed += 1
+            self.last_analyzed_at = time.time()
+            self.last_new_frame_analyzed_at = self.last_analyzed_at
+        else:
+            self.cached_frames += 1
 
     def note_input_error(self, message: str) -> None:
         """Why the last frame could not be used, if it could not. Empty clears it."""
@@ -70,11 +113,18 @@ class RuntimeDiagnostics:
     # -- publishing ---------------------------------------------------------
 
     def document(self, camera_stats=None, now: Optional[float] = None) -> dict:
-        """Build the document from the loop's counters plus whatever the camera reports."""
+        """Build the document from the loop's counters plus the camera's own lifecycle."""
         now = now if now is not None else time.time()
         stats = camera_stats
+        connected = bool(getattr(stats, "connected", False)) if stats else False
         last_frame_at = getattr(stats, "last_frame_at", 0.0) if stats else 0.0
-        document = {
+        first_frame_at = getattr(stats, "first_frame_at", 0.0) if stats else 0.0
+        decode_failures = getattr(stats, "decode_failures", 0) if stats else 0
+        reconnects = getattr(stats, "reconnects", 0) if stats else 0
+        reconnect_failures = getattr(stats, "reconnect_failures", 0) if stats else 0
+        connect_attempts = getattr(stats, "connect_attempts", 0) if stats else 0
+
+        return {
             "schema": SCHEMA,
             "published_at": int(now),
             "process": {
@@ -82,38 +132,57 @@ class RuntimeDiagnostics:
                 "uptime_s": round(now - self.started_at, 1),
             },
             "input": {
-                # Both, because "which camera is it using" and "which camera was it told to
-                # use" are different questions and the answer differs after a --source that
-                # disagreed with run/camera.txt.
+                # Which camera is in use, and which one was asked for: after a --source that
+                # disagreed with run/camera.txt these differ, and that is worth seeing.
                 "source_configured": self.source_configured,
                 "source_effective": self.source_effective,
                 "backend": self.backend,
-                "connected": bool(stats is not None and last_frame_at > 0),
+                # From the socket, not inferred. See the module docstring.
+                "connected": connected,
+                "connected_since": int(getattr(stats, "connected_since", 0) or 0) or None,
+                "connected_for_s": _optional_age(
+                    now, getattr(stats, "connected_since", 0.0)) if connected else None,
                 "last_frame_at": int(last_frame_at) if last_frame_at else 0,
-                "last_frame_age_s": round(now - last_frame_at, 2) if last_frame_at else None,
+                "last_frame_age_s": _optional_age(now, last_frame_at),
+                "first_frame_at": int(first_frame_at) if first_frame_at else 0,
                 "frames_received": getattr(stats, "frames", 0) if stats else 0,
                 "frames_skipped": getattr(stats, "skipped", 0) if stats else 0,
-                "decode_failures": getattr(stats, "decode_failures", 0) if stats else 0,
-                "reconnects": getattr(stats, "reconnects", 0) if stats else 0,
+                "decode_failures": decode_failures,
+                "connect_attempts": connect_attempts,
+                "reconnects": reconnects,
+                "reconnect_failures": reconnect_failures,
+                # None = no attempt yet, so "never reconnected" is not "not reconnecting".
+                "last_reconnect_ok": getattr(stats, "last_reconnect_ok", None) if stats else None,
+                "last_reconnect_age_s": _optional_age(
+                    now, getattr(stats, "last_reconnect_at", 0.0)) if stats else None,
+                "last_disconnect_reason": getattr(stats, "last_disconnect_reason", "") if stats else "",
                 "receive_fps": round(stats.fps(), 2) if stats else None,
                 "last_error": self.last_error,
             },
             "analysis": {
+                # Deliberately three separate counters. "iterations" is how hard the loop is
+                # spinning; "new_frames" is how much is actually being analysed; the
+                # difference is the loop re-running on a cached picture.
+                "iterations": self.iterations,
+                "new_frames": self.new_frames,
+                "cached_frames": self.cached_frames,
                 "frames_analyzed": self.analyzed,
                 "last_analyzed_at": int(self.last_analyzed_at) if self.last_analyzed_at else 0,
-                "last_analyzed_age_s": (round(now - self.last_analyzed_at, 2)
-                                        if self.last_analyzed_at else None),
+                "last_analyzed_age_s": _optional_age(now, self.last_analyzed_at),
+                "last_new_frame_age_s": _optional_age(now, self.last_new_frame_analyzed_at),
                 "analyze_fps": (round(self.analyzed / max(now - self.started_at, 1e-6), 2)
                                 if self.started_at else None),
+                "loop_fps": (round(self.iterations / max(now - self.started_at, 1e-6), 2)
+                             if self.started_at else None),
             },
             "publish": {
                 "ok": self.publish_ok,
                 "error": self.publish_error,
                 "last_write_at": int(self._last_write) if self._last_write else 0,
                 "write_failures": self._write_failures,
+                "last_write_age_s": _optional_age(now, self._last_write),
             },
         }
-        return document
 
     def publish(self, camera_stats=None, now: Optional[float] = None) -> bool:
         """Write the document if enough time has passed. Never raises into the loop."""

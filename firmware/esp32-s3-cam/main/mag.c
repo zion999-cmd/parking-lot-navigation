@@ -23,6 +23,7 @@
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 
 #include "mag.h"
@@ -643,12 +644,14 @@ static void mag_task(void *arg)
             if (mux_select(r->channel) != ESP_OK) {
                 r->ok = false;
                 r->errors++;
+                  r->last_error_us = esp_timer_get_time();
                 continue;
             }
             r->ut_per_lsb = s_qmcp_scale[i];
             if (read_sample(r)) {
                 r->ok = true;
                 r->reads++;
+                  r->last_ok_us = esp_timer_get_time();
                 /* All-zero counts from a chip that answers is what a disturbed register set looks
                  * like: measured after a 5 V excursion, three sensors kept ACKing and reporting
                  * 0.0 uT until they were reconfigured. Self-heal rather than requiring a power
@@ -668,6 +671,7 @@ static void mag_task(void *arg)
             } else {
                 r->ok = false;
                 r->errors++;
+                  r->last_error_us = esp_timer_get_time();
             }
         }
         /* One block every ten seconds. Every second was four lines of numbers nobody was reading,
@@ -822,3 +826,41 @@ uint8_t mag_count(void)   { return 0; }
 bool mag_get(uint8_t i, mag_reading_t *out) { (void)i; (void)out; return false; }
 
 #endif
+
+int mag_diag_channels(mag_channel_diag_t *out, int max)
+{
+    if (out == NULL || max <= 0) {
+        return 0;
+    }
+    int64_t now = esp_timer_get_time();
+    int n = 0;
+    portENTER_CRITICAL(&s_lock);
+    for (uint8_t i = 0; i < s_count && n < max; i++) {
+        const mag_reading_t *r = &s_readings[i];
+        mag_channel_diag_t *d = &out[n++];
+        memset(d, 0, sizeof(*d));
+        d->present = 1;
+        d->channel = r->channel;
+        d->ok = r->ok ? 1 : 0;
+        d->reads = r->reads;
+        d->errors = r->errors;
+        d->last_ok_age_ms = (r->last_ok_us > 0) ? (now - r->last_ok_us) / 1000 : -1;
+        d->last_error_age_ms = (r->last_error_us > 0) ? (now - r->last_error_us) / 1000 : -1;
+        /*
+         * Per channel, from the last sample, not from the cumulative ratio: a channel that
+         * answered 90000 times and has been failing for twelve seconds is failing now, and
+         * the ratio is not a health report. "never" is its own answer.
+         */
+        if (!d->ok && r->last_ok_us == 0) {
+            d->state = "never";
+        } else if (!d->ok) {
+            d->state = "failing";
+        } else if (d->last_ok_age_ms > 2000) {
+            d->state = "stale";
+        } else {
+            d->state = "ok";
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return n;
+}

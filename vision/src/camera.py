@@ -59,22 +59,48 @@ MAX_PENDING = 2
 
 @dataclass
 class StreamStats:
-    """Lightweight counters so the caller can report real fps and stalls."""
+    """Lightweight counters so the caller can report real fps and stalls.
+
+    The connection fields exist because "is there a connection" was being inferred from
+    `last_frame_at > 0`, which is a different question and answers it wrongly in both
+    directions: a stream that opened and never delivered a frame looks disconnected, and a
+    stream that delivered one frame and then wedged looks connected - which is the case that
+    actually happens here. `connected` is maintained by the reader thread from the real
+    socket lifecycle; nothing infers it.
+    """
 
     frames: int = 0              # decoded, whether or not the caller was quick enough to take it
     skipped: int = 0             # decoded but replaced by a newer one before the caller asked
-    reconnects: int = 0
+    reconnects: int = 0          # reconnect *attempts*, as it always did
     decode_failures: int = 0
     started_at: float = field(default_factory=time.time)
     last_frame_at: float = 0.0
+
+    # -- connection lifecycle, maintained by MJPEGStream ---------------------
+    connected: bool = False          # holding an open response right now
+    connected_since: float = 0.0     # when the current connection opened
+    disconnected_since: float = 0.0  # when it last closed, 0 if never connected
+    connect_attempts: int = 0        # including the first one
+    reconnect_failures: int = 0      # attempts that did not produce a connection
+    last_reconnect_ok: Optional[bool] = None
+    last_disconnect_reason: str = ""  # why the socket went away, "" if it has not
+    last_reconnect_at: float = 0.0
+    first_frame_at: float = 0.0      # 0 = never delivered a frame at all
 
     def fps(self) -> float:
         dt = max(time.time() - self.started_at, 1e-6)
         return self.frames / dt
 
+    def age_of_last_frame(self) -> Optional[float]:
+        """Seconds since the last decoded frame, or None if there has never been one."""
+        if not self.last_frame_at:
+            return None
+        return max(time.time() - self.last_frame_at, 0.0)
+
     def summary(self) -> str:
         return (f"frames={self.frames} fps={self.fps():.1f} skipped={self.skipped} "
-                f"reconnects={self.reconnects} decode_failures={self.decode_failures}")
+                f"reconnects={self.reconnects} decode_failures={self.decode_failures} "
+                f"connected={self.connected}")
 
 
 class CameraError(RuntimeError):
@@ -100,6 +126,8 @@ class OpenCvVideoCapture:
             return None
         self.stats.frames += 1
         self.stats.last_frame_at = time.time()
+        if not self.stats.first_frame_at:
+            self.stats.first_frame_at = self.stats.last_frame_at
         return frame
 
     def close(self) -> None:
@@ -161,13 +189,24 @@ class MjpegHttpReader:
         if m:
             self._boundary = m.group(1).strip().strip('"').encode()
 
-    def _close(self) -> None:
+        # The socket is open. That is the only thing this says: a connected stream that never
+        # sends a byte is the failure this project keeps meeting, and it stays "connected".
+        self.stats.connect_attempts += 1
+        self.stats.connected = True
+        self.stats.connected_since = time.time()
+
+    def _close(self, reason: str = "") -> None:
         if self._resp is not None:
             try:
                 self._resp.close()
             except Exception:
                 pass
             self._resp = None
+        if self.stats.connected:
+            self.stats.connected = False
+            self.stats.disconnected_since = time.time()
+            if reason:
+                self.stats.last_disconnect_reason = reason
 
     # -- frame extraction ---------------------------------------------------
 
@@ -271,6 +310,8 @@ class MjpegHttpReader:
         self._height, self._width = frame.shape[:2]
         self.stats.frames += 1
         self.stats.last_frame_at = time.time()
+        if not self.stats.first_frame_at:
+            self.stats.first_frame_at = self.stats.last_frame_at
         return frame
 
     def read(self) -> Optional[np.ndarray]:
@@ -313,9 +354,16 @@ class MjpegHttpReader:
                     self._pending.append(frame)
 
     def _reconnect(self) -> bool:
-        """Try to get the stream back. False means not now (so the pump can stop promptly)."""
+        """Try to get the stream back. False means not now (so the pump can stop promptly).
+
+        The retry policy is unchanged - one attempt per call, with the configured delay. What is
+        added is the record of it: an attempt that fails is counted separately from one that
+        succeeds, because "reconnects is non-zero" is not the same as "it is reconnecting right
+        now", and the diagnostics used to say the second when they meant the first.
+        """
         self.stats.reconnects += 1
-        self._close()
+        self.stats.last_reconnect_at = time.time()
+        self._close("the stream ended or failed to read")
         if self._stop.is_set():
             return False
         time.sleep(self.reconnect_delay)
@@ -323,10 +371,14 @@ class MjpegHttpReader:
             return False
         try:
             self._connect()
-            return True
-        except CameraError:
+        except CameraError as exc:
             self._resp = None
+            self.stats.reconnect_failures += 1
+            self.stats.last_reconnect_ok = False
+            self.stats.last_disconnect_reason = str(exc)
             return False
+        self.stats.last_reconnect_ok = True
+        return True
 
     def close(self) -> None:
         self._stop.set()

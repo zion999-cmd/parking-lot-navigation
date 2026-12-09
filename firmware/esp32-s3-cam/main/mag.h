@@ -36,6 +36,13 @@ typedef struct {
     float ut_per_lsb;      /* which range was inferred, so the number can be checked */
     uint32_t reads;        /* successful reads since boot */
     uint32_t errors;       /* failed reads since boot */
+    /*
+     * When this channel last answered, on this device's monotonic clock (µs; 0 = never).
+     * The cumulative counters are history: a channel with 90000 reads and a 12-second-old
+     * last success is broken now, and a ratio cannot say that. Diagnostics need the age.
+     */
+    int64_t last_ok_us;
+    int64_t last_error_us;
 } mag_reading_t;
 
 esp_err_t mag_start(void);
@@ -46,3 +53,23 @@ void mag_request_rescan(void);
 uint8_t mag_count(void);
 bool mag_get(uint8_t index, mag_reading_t *out);
 const char *mag_diag(void);
+
+/*
+ * Per-channel diagnostic snapshot.
+ *
+ * `state` is derived per channel, not for the module: one dead channel out of four is a very
+ * different problem from four dead channels, and a single module-level "ok" hides it. Ages are
+ * monotonic and computed here.
+ */
+typedef struct {
+    int present;             /* 1 if this slot has a sensor at all */
+    uint8_t channel;         /* TCA9548A channel */
+    int ok;                  /* the last read succeeded */
+    uint32_t reads;
+    uint32_t errors;
+    int64_t last_ok_age_ms;  /* -1 = never answered */
+    int64_t last_error_age_ms;
+    const char *state;       /* ok / stale / failing / never */
+} mag_channel_diag_t;
+
+int mag_diag_channels(mag_channel_diag_t *out, int max);

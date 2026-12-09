@@ -1438,7 +1438,8 @@ def main() -> int:
                         print(f"  could not reload {args.config}: {exc}", file=sys.stderr)
 
             fresh = still_frame if use_still else cam.read()
-            if fresh is not None:
+            got_new_frame = fresh is not None
+            if got_new_frame:
                 frame = zoom.zoom_frame(fresh, args.zoom)
                 last_frame_at = time.time()
                 stall_warned = False
@@ -1523,11 +1524,20 @@ def main() -> int:
             if wrote is not None:
                 state_written[0], state_written[1] = wrote
 
-            # -- runtime diagnostics, on this frame's facts ----------------------
+            # -- runtime diagnostics, on this pass's facts -----------------------
+            #
+            # got_new_frame is what read() reported. A pass that re-used the previous picture
+            # is counted as a cached pass, and does NOT advance the analysis timestamp - the
+            # loop is spinning, not analysing, and saying otherwise is how a stalled camera
+            # looked healthy.
             if diag is not None:
-                diag.note_analysis(elapsed + started)
-                diag.note_input_error("" if stall <= STALE_AFTER_S
-                                      else f"no frames for {stall:.1f}s")
+                diag.note_iteration(got_new_frame)
+                if not got_new_frame:
+                    diag.note_input_error(f"no new frame; re-analysing the cached one "
+                                          f"(no frames for {stall:.1f}s)")
+                else:
+                    diag.note_input_error("" if stall <= STALE_AFTER_S
+                                          else f"no frames for {stall:.1f}s")
                 diag.note_state_write(not publish_failure[0], publish_failure[0])
                 diag.publish(cam.stats if cam is not None else None)
             if event_log is not None:

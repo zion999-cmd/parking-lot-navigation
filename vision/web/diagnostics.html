@@ -46,6 +46,10 @@
  .pill.observed{color:var(--ok);border-color:#1d3a1d}
  .pill.inferred{color:var(--warn);border-color:#3a2f1d}
  .pill.unknown{color:var(--unk);border-style:dashed}
+ .pill.stale{color:var(--warn);border-style:dotted}
+ .pill.invalid{color:var(--bad);border-style:dashed}
+ .pill.historical{color:var(--unk);border-style:dotted}
+ .hist{opacity:.55}
  table{width:100%;border-collapse:collapse;table-layout:fixed}
  td,th{padding:4px 10px 4px 0;vertical-align:top;text-align:left;
        overflow-wrap:anywhere;word-break:break-word;border-bottom:1px solid #1a1e27}
@@ -118,11 +122,22 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+const CERTAINTY_LABEL = {
+  observed: "实测",
+  inferred: "推断",
+  stale: "过期",
+  invalid: "不符合契约",
+  historical: "历史",
+  unknown: "未知",
+};
 function pill(certainty) {
   const c = certainty || "unknown";
-  const label = c === "observed" ? "实测" : c === "inferred" ? "推断" : "未知";
-  return `<span class="pill ${esc(c)}">${label}</span>`;
+  return `<span class="pill ${esc(c)}">${esc(CERTAINTY_LABEL[c] || "未知")}</span>`;
 }
+/* Only an observation made this time may drive a conclusion. "stale" is read but old,
+ * "historical" is kept for context, "unknown" is nothing - none of them is evidence about
+ * now, and a chain built from one would be a guess wearing a diagnosis. */
+const isCurrent = s => !!s && s.certainty === "observed";
 
 function age(seconds) {
   if (seconds == null) return "—";
@@ -203,17 +218,21 @@ function renderSummary() {
   const counts = perception.counts || {};
   const total = perception.total || 0;
 
-  const inputState = (pc.certainty !== "observed")
-    ? ["未知", "unk"]
+  const inputState = !isCurrent(pc)
+    ? [(pc.certainty === "stale" ? "过期" : "未知"), "unk"]
     : (input.connected && (input.last_frame_age_s == null || input.last_frame_age_s < 3))
       ? ["有帧", "ok"] : ["无帧", "bad"];
 
-  const boardState = board.certainty === "observed" ? ["可达", "ok"] : ["未知", "unk"];
+  const boardState = board.certainty === "observed" ? ["可达", "ok"]
+    : board.certainty === "stale" ? ["过期", "warn"]
+    : board.certainty === "invalid" ? ["非契约响应", "bad"]
+    : ["未知", "unk"];
   const baysState = total
     ? (counts.UNKNOWN === total ? ["全 UNKNOWN", "warn"] : [`${counts.EMPTY} 空 / ${counts.OCCUPIED} 占`, "ok"])
     : ["未知", "unk"];
   const publish = section("publish") || {};
-  const pubState = publish.write_ok === false ? ["写失败", "bad"]
+  const pubState = publish.certainty === "stale" ? ["过期", "warn"]
+    : publish.write_ok === false ? ["写失败", "bad"]
     : publish.state_document_age_s == null ? ["未知", "unk"]
     : (publish.state_document_age_s < 5 ? ["在发布", "ok"] : ["过期", "warn"]);
 
@@ -228,9 +247,21 @@ function renderSummary() {
          `共 ${total} 个 · 文档 ${age(perception.age_s)}`, baysState[1], perception.certainty),
     card("板子", `<span class="${boardState[1]}">${boardState[0]}</span>`,
          board.certainty === "observed"
-           ? `固件 ${esc(board.data.identity.firmware)} · RSSI ${esc(board.data.identity.rssi_dbm)} dBm`
+           ? `固件 ${esc(board.data.identity.firmware)} · RSSI ${esc(board.data.identity.rssi_dbm)} dBm` + ledHint(board)
            : esc(board.reason || "没有回答"), boardState[1], board.certainty),
   ].join("");
+}
+
+/* Board reachable but the strip cannot fetch from this PC is a different fault from the
+ * board being unreachable, and it is the one that looks like "everything is fine" from here:
+ * the board answers, so every board field is green, while the strip is dark. Say it in the
+ * summary rather than leaving it to section 6. */
+function ledHint(board) {
+  const led = (board.data || {}).led;
+  if (!led) return "";
+  if (led.last_fetch === "ok" && led.mode === "business") return "";
+  if (led.mode === "dark-unknown") return " · 灯带全黑（文档正常，无可绘制的车位）";
+  return ` · <span class="bad">灯带拉取 ${esc(led.last_fetch)}</span>`;
 }
 
 /* ---- 2 input ------------------------------------------------------------ */
@@ -244,6 +275,9 @@ function renderInput() {
   }
   const i = pc.input || {};
   const stalled = i.last_frame_age_s == null || i.last_frame_age_s > 3;
+  const relaunched = i.last_reconnect_ok === false
+    ? '<span class="bad">最近一次重连失败</span>'
+    : i.last_reconnect_ok === true ? '<span class="dim">最近一次重连成功</span>' : '<span class="unk">尚未重连过</span>';
   $("input").innerHTML = [
     card("配置的源", `<code class="small">${esc(i.source_configured || "—")}</code>`,
          `后端 ${esc(i.backend || "—")}`),
@@ -251,7 +285,9 @@ function renderInput() {
          i.source_configured === i.source_effective
            ? "与配置一致" : "<span class='warn'>与配置不同</span>"),
     card("连接", i.connected ? '<span class="ok">已连上</span>' : '<span class="bad">未连上</span>',
-         `重连 ${esc(i.reconnects == null ? "—" : i.reconnects)} 次`),
+         `${relaunched}<br>尝试 ${esc(i.connect_attempts == null ? "—" : i.connect_attempts)} 次 · `
+         + `重连 ${esc(i.reconnects == null ? "—" : i.reconnects)} 次（失败 `
+         + `${esc(i.reconnect_failures == null ? "—" : i.reconnect_failures)}）`),
     card("最近一帧", stalled ? '<span class="bad">无新帧</span>' : `<span class="ok">${age(i.last_frame_age_s)}</span>`,
          `接收 ${esc(i.frames_received == null ? "—" : i.frames_received)} 帧 · `
          + `${esc(i.receive_fps == null ? "—" : i.receive_fps)} fps`),
@@ -280,14 +316,19 @@ function renderPerception() {
   }
   const c = p.counts || {};
   const a = (pc && pc.analysis) || {};
+  const hist = p.historical ? ' <span class="pill historical">历史</span>' : '';
   $("perception").innerHTML = [
     card("EMPTY", `<span class="ok">${esc(c.EMPTY || 0)}</span>`, `共 ${esc(p.total || 0)} 个车位`),
     card("OCCUPIED", `<span class="warn">${esc(c.OCCUPIED || 0)}</span>`,
          p.vehicle && p.vehicle.location ? `车辆在 ${esc(p.vehicle.location.id || p.vehicle.location.kind)}` : ""),
-    card("UNKNOWN", `<span class="${c.UNKNOWN === p.total ? "bad" : "unk"}">${esc(c.UNKNOWN || 0)}</span>`,
-         p.all_unknown_reason ? esc(p.all_unknown_reason) : "正常业务判定"),
+    card("UNKNOWN", `<span class="${c.UNKNOWN === p.total ? "bad" : "unk"}">${esc(c.UNKNOWN || 0)}</span>${hist}`,
+         p.all_unknown_reason ? esc(p.all_unknown_reason)
+           : (p.historical ? esc(p.reason || "文档已过期，以下为历史") : "正常业务判定")),
     card("处理帧率", esc(a.analyze_fps == null ? "—" : `${a.analyze_fps} fps`),
-         `已处理 ${esc(a.frames_analyzed == null ? "—" : a.frames_analyzed)} 帧 · ${age(a.last_analyzed_age_s)}`),
+         `新帧 ${esc(a.new_frames == null ? "—" : a.new_frames)} / 主循环 `
+         + `${esc(a.iterations == null ? "—" : a.iterations)}<br>`
+         + `缓存画面重算 ${esc(a.cached_frames == null ? "—" : a.cached_frames)} · `
+         + `最近新帧 ${age(a.last_new_frame_age_s)}`),
   ].join("");
   if (p.all_unknown_reason) {
     $("perceptionNote").style.display = "";
@@ -313,7 +354,9 @@ function renderPublish() {
       ? `${p.route_ok ? '<span class="ok">有路线</span>' : '<span class="warn">被拒绝/无目标</span>'}`
         + `${p.route_target ? ` · 目标 <code>${esc(p.route_target)}</code>` : ""}`
       : '<span class="warn">未生成</span>'],
-    ["最近一次写入", write],
+    ["最近一次写入", write + (p["historical"] ? ' <span class="pill historical">历史</span>' : "")],
+    ["车位文档是否当前", p.state_document_current ? '<span class="ok">是</span>'
+      : '<span class="warn">否（历史数据，不参与传导链）</span>'],
     ["写入失败次数", `${esc(p.write_failures == null ? "—" : p.write_failures)}`],
   ]);
 }
@@ -349,38 +392,59 @@ function renderBoard() {
 }
 
 /* ---- 6 led -------------------------------------------------------------- */
+const STAGE_LABEL = { ok: "成功", failed: "失败", "not-reached": "未执行" };
+function stageCell(value) {
+  const cls = value === "ok" ? "ok" : value === "failed" ? "bad" : "unk";
+  return `<span class="${cls}">${esc(STAGE_LABEL[value] || value || "—")}</span>`;
+}
+
 function renderLed() {
   const b = section("board");
-  if (!b || b.certainty !== "observed" || !b.data.led) {
-    $("led").innerHTML = unknownCard("灯带", b && b.certainty !== "observed"
-      ? "板子不可达，灯带状态无从得知" : "板子没有报告灯带状态");
+  if (!b || b.certainty !== "observed") {
+    $("led").innerHTML = unknownCard("灯带", b && b.certainty === "stale"
+      ? "板子的最近一次回答已经过期，灯带状态不是当前的"
+      : "板子不可达，灯带状态无从得知");
     $("ledNote").style.display = "none";
     return;
   }
   const l = b.data.led;
+  if (!l) {
+    $("led").innerHTML = unknownCard("灯带", "板子没有报告灯带状态");
+    $("ledNote").style.display = "none";
+    return;
+  }
+  const pipeline = l.pipeline || {};
   const modeClass = l.mode === "business" ? "ok" : (l.mode === "disabled" ? "unk" : "warn");
-  const fetchClass = l.last_fetch === "ok" ? "ok" : (l.last_fetch === "never" ? "unk" : "bad");
   $("led").innerHTML = [
     card("逻辑输出", `<span class="${modeClass}">${esc(l.mode || "—")}</span>`,
          l.blank_reason ? esc(l.blank_reason) : "按车位颜色输出"),
-    card("最近拉取", `<span class="${fetchClass}">${esc(l.last_fetch || "—")}</span>`,
+    card("最近拉取", stageCell(pipeline.http),
          `${age((l.last_attempt_age_ms || 0) / 1000)} · HTTP ${esc(l.http_code || "—")}`),
-    card("最近成功", l.last_fetch_ok_age_ms == null ? '<span class="unk">从未</span>'
-      : `<span class="ok">${age(l.last_fetch_ok_age_ms / 1000)}</span>`,
-      `解析成功 ${age(l.last_parse_ok_age_ms == null ? null : l.last_parse_ok_age_ms / 1000)}`),
-    card("文档时间戳", l.document_ts == null ? '<span class="unk">无</span>'
-      : `<code class="small">${esc(l.document_ts)}</code>`,
-      `板子算出的年龄 ${l.document_age_ms == null ? "—" : (l.document_age_ms / 1000).toFixed(1) + " 秒"}`),
+    card("最近解析", stageCell(pipeline.json),
+         `成功 ${age(l.last_json_ok_age_ms == null ? null : l.last_json_ok_age_ms / 1000)}`),
+    card("结构校验", stageCell(pipeline.spots),
+         `含 spots ${age(l.last_spots_ok_age_ms == null ? null : l.last_spots_ok_age_ms / 1000)}`),
+    card("文档新鲜度", stageCell(pipeline.fresh),
+         l.document_ts == null ? "无时间戳"
+           : `时间戳 ${age((l.doc_ts_changed_age_ms || 0) / 1000)}前才变过`),
+    card("路线文档", stageCell((l.route || {}).http),
+         `解析 ${STAGE_LABEL[(l.route || {}).parsed] || esc((l.route || {}).parsed)}`),
+    card("RMT 发送", l.rmt && l.rmt.ok === -1 ? '<span class="unk">从未发送</span>'
+      : (l.rmt && l.rmt.ok === 1 ? '<span class="ok">上次成功</span>'
+                                 : '<span class="bad">上次失败</span>'),
+      l.rmt ? `累计失败 ${esc(l.rmt.failures)}` : ""),
     card("车位计数", `${esc((l.bays || {}).empty)} 空 / ${esc((l.bays || {}).occupied)} 占`,
-      `其他 ${esc((l.bays || {}).other)} · 文档含 ${esc((l.bays || {}).known)} 个`),
+      `未知 ${esc((l.bays || {}).unknown)} · 导航 ${esc((l.bays || {}).navigation)}`),
     card("物理发光", '<span class="unk">未验证</span>',
       "WS2812 无回读；没有光电或摄像头校验", "unk", "unknown"),
   ].join("");
   $("ledNote").style.display = "";
-  $("ledNote").innerHTML = `<b>“逻辑输出”与“物理发光”是两件事。</b>`
-    + `前者是固件算出来应该显示什么（<code>${esc(l.mode)}</code>），后者需要看灯。`
-    + `没有光电反馈，本页<b>不会</b>声称灯珠实际亮或灭。`
-    + `<br>拉取地址 <code>${esc(l.url || "—")}</code>`;
+  $("ledNote").innerHTML = `<b>拉取、解析、结构、新鲜度、发送是五件事。</b>`
+    + `“未执行”表示前一步就失败了，不能算“失败”，也更不能算成功。`
+    + `<br>“逻辑输出”是固件算出应该显示什么（<code>${esc(l.mode)}</code>），`
+    + `“物理发光”需要看灯 —— <b>没有反馈，本页不会声称灯珠亮或灭</b>。`
+    + `<br>状态文档 <code>${esc(l.url || "—")}</code>`
+    + `<br>路线文档 <code>${esc(l.route_url || "—")}</code>（两个不同的请求）`;
 }
 
 /* ---- 7 gate ------------------------------------------------------------- */
@@ -406,50 +470,68 @@ function renderGate() {
 }
 
 /* ---- 8 readers ---------------------------------------------------------- */
+const RFID_LABEL = {
+  "tag-present": ["有标签", "ok"], "no-tag": ["无标签（读写器正常）", "dim"],
+  "error": ["读取失败", "bad"], "no-data": ["未开始采集", "unk"],
+  "absent": ["未安装", "unk"],
+};
+const MAG_LABEL = {
+  "ok": ["全部通道正常", "ok"], "degraded": ["部分通道异常", "warn"],
+  "error": ["全部通道异常", "bad"], "absent": ["未安装", "unk"],
+};
+
 function renderReaders() {
   const b = section("board");
   if (!b || b.certainty !== "observed") {
-    $("readers").innerHTML = unknownCard("RFID / 地磁", "板子不可达");
+    $("readers").innerHTML = unknownCard("RFID / 地磁", b && b.certainty === "stale"
+      ? "板子的回答已过期" : "板子不可达");
     return;
   }
   const r = b.data.rfid || {};
   const m = b.data.mag || {};
-  const rfidLabel = {
-    "tag-present": ["有标签", "ok"], "no-tag": ["无标签（读写器正常）", "dim"],
-    "error": ["读取异常", "bad"], "no-data": ["未采集", "unk"],
-    "absent": ["未安装", "unk"], "stale": ["数据过期", "warn"],
-  }[r.state] || ["未知", "unk"];
-  const magLabel = {
-    "ok": ["采集正常", "ok"], "degraded": ["部分通道失败", "warn"],
-    "error": ["采集异常", "bad"], "absent": ["未安装", "unk"], "unknown": ["未知", "unk"],
-  }[m.state] || ["未知", "unk"];
+  const rfidLabel = RFID_LABEL[r.state] || ["未知", "unk"];
+  const magLabel = MAG_LABEL[m.state] || ["未知", "unk"];
+  const rfidRound = r.last_round_ok == null ? '<span class="unk">从未轮询</span>'
+    : (r.last_round_ok
+        ? `<span class="ok">上一轮成功</span>`
+        : `<span class="bad">上一轮失败（${esc(r.last_round)}）</span>`);
   $("readers").innerHTML = [
-    card("RFID", `<span class="${rfidLabel[1]}">${rfidLabel[0]}</span>`
-      + (r.reads != null ? ` <span class="dim small">${esc(r.reads)} 帧</span>` : ""),
-      "“无标签”和“读取异常”是两件事，不要合并"),
+    card("RFID", `<span class="${rfidLabel[1]}">${rfidLabel[0]}</span>`,
+      `${rfidRound} · ${age(r.last_round_age_ms == null ? null : r.last_round_age_ms / 1000)}`
+      + `<br>标签 ${esc(r.tags == null ? "—" : r.tags)} 个 · `
+      + `<span class="dim">历史：${esc((r.history || {}).polls)} 轮 / ${esc((r.history || {}).errors)} 错</span>`),
     card("地磁", `<span class="${magLabel[1]}">${magLabel[0]}</span>`,
-      `${esc(m.channels == null ? "—" : m.channels)} 通道 · ${esc(m.reads == null ? "—" : m.reads)} 次读 · `
-      + `<span class="${m.errors ? "warn" : ""}">${esc(m.errors == null ? "—" : m.errors)} 次错</span>`),
+      `${esc(m.channels == null ? "—" : m.channels)} 通道 · 正常 ${esc(m.ok_channels == null ? "—" : m.ok_channels)} · `
+      + `异常 ${esc(m.failing_channels == null ? "—" : m.failing_channels)}`
+      + `<br>最近有效 ${age(m.last_ok_age_ms == null ? null : m.last_ok_age_ms / 1000)} · `
+      + `<span class="dim">历史：${esc((m.history || {}).reads)} 读 / ${esc((m.history || {}).errors)} 错</span>`),
   ].join("");
 }
 
 /* ---- 9 beacon ----------------------------------------------------------- */
 function renderBeacon() {
   const b = section("board");
-  if (!b || b.certainty !== "observed" || !b.data.beacon) {
-    $("beacon").innerHTML = unknownCard("Beacon", "板子不可达 —— PC 侧只能看到自己发了多少包，看不到板子收没收到");
+  if (!b || b.certainty !== "observed") {
+    $("beacon").innerHTML = unknownCard("Beacon",
+      "板子不可达 —— PC 侧只能看到自己发了多少包，看不到板子收没收到");
     $("beaconNote").style.display = "none";
     return;
   }
-  const n = b.data.beacon;
-  const heard = n.count > 0;
+  const n = b.data.beacon || {};
+  const heard = (n.count || 0) > 0;
+  const recent = n.last_age_ms != null && n.last_age_ms < 10000;
   $("beacon").innerHTML = [
-    card("接收次数", heard ? `<span class="ok">${esc(n.count)}</span>` : '<span class="bad">0</span>',
-      heard ? `最近 ${age((n.last_age_ms || 0) / 1000)}` : "板子从未收到广播"),
+    card("接收次数", heard ? `<span class="ok">${esc(n.count)}</span>`
+      : '<span class="bad">0</span>',
+      heard ? `最近 ${age((n.last_age_ms || 0) / 1000)}`
+        : "板子从未收到广播"),
+    card("当前是否在用", recent ? '<span class="ok">在用</span>'
+      : '<span class="warn">未在用</span>',
+      recent ? "地址来自广播" : "广播已过期，板子回落到编译期地址"),
     card("报文来源", `<code class="small">${esc(n.last_from || "—")}</code>`,
       `地址变化 ${n.last_changed_age_ms == null ? "从未" : age(n.last_changed_age_ms / 1000)}`),
     card("当前生效", `<code class="small">${esc((b.data.server || {}).host || "—")}</code>`,
-      `来源 ${esc((b.data.server || {}).source)}`),
+      `来源 ${esc((b.data.server || {}).source)} ${pill((b.data.server || {}).certainty)}`),
   ].join("");
   $("beaconNote").style.display = "";
   $("beaconNote").innerHTML = `<b>这些数字来自板子，不是来自 PC。</b>`
@@ -490,47 +572,72 @@ function renderEvents() {
 
 /* ---- 11 chains ---------------------------------------------------------- */
 function renderChains() {
-  /* Only chains the current readings actually support. Nothing is listed for completeness:
-     a guess dressed as a diagnosis is worse than no diagnosis, because it ends the search. */
+  /* Only chains the current readings actually support, and only from observations made now.
+     A historical count, a cumulative total or a stale section is not evidence about the
+     present: a guess dressed as a diagnosis ends the search, which is worse than none. */
   const chains = [];
+  const notEvidence = [];
   const pc = section("pc");
   const input = (pc && pc.input) || {};
-  const perception = section("perception") || {};
-  const counts = perception.counts || {};
+  const perception = section("perception");
+  const counts = (perception && perception.counts) || {};
   const board = section("board");
-  const led = board && board.certainty === "observed" ? (board.data.led || null) : null;
+  const led = board && isCurrent(board) ? ((board.data || {}).led || null) : null;
 
-  if (pc && pc.certainty === "observed" && input.last_frame_age_s > 3) {
-    chains.push(`<b>没有新帧</b> → 本轮没有画面 → <code>parking_state.json</code> 里的车位会是 `
-      + `<code>UNKNOWN</code>（原因 <code>${esc(input.last_error || "no frames")}</code>）`
-      + ` → 即使板子能拿到文档，灯带也会因为“不是 EMPTY/OCCUPIED”而逐条画黑。`
-      + ` 这条链的每一环都有实测字段支持。`);
+  if (pc && pc.certainty === "stale") notEvidence.push("采集输入（运行时文档已过期）");
+  if (perception && perception.certainty === "stale") notEvidence.push("车位状态（文档已过期）");
+  if (board && board.certainty !== "observed") notEvidence.push("板子（" + esc(board.certainty) + "）");
+
+  if (isCurrent(pc) && input.last_frame_age_s > 3) {
+    chains.push(`<b>没有新帧</b>（距上一帧 ${age(input.last_frame_age_s)}）→ 这一轮没有画面 → `
+      + `<code>parking_state.json</code> 里的车位会是 <code>UNKNOWN</code>`
+      + (input.last_error ? `（原因 <code>${esc(input.last_error)}</code>）` : "")
+      + ` → 即使板子能取到文档，灯带也会因为“不是 EMPTY/OCCUPIED”而逐条画黑。`);
+    if (input.connected) {
+      chains.push(`注意：<b>连接是存在的</b>（socket 未断），所以这条链断在“相机不供帧”，`
+        + `不是断在网络。两者的排查方向不同。`);
+    }
   }
-  if (perception.certainty === "observed" && perception.all_unknown_reason) {
+  if (perception && isCurrent(perception) && perception.all_unknown_reason) {
     chains.push(`<b>文档在发布，但全部车位 UNKNOWN</b>（${esc(perception.all_unknown_reason)}）`
       + ` → 这不是通信故障：<code>timestamp</code> 是新的、板子能取到文档。`
       + ` 影响的是“显示什么”，不是“能不能连上”。`);
   }
   if (led && led.mode === "dark-unknown") {
-    chains.push(`<b>灯带全黑且拉取正常</b>（fetch=${esc(led.last_fetch)}，`
-      + `${age((led.last_fetch_ok_age_ms || 0) / 1000)}成功过）`
-      + ` → 黑的原因在状态内容，不在链路：${esc(led.blank_reason)}。`);
+    chains.push(`<b>灯带全黑，但拉取是成功的</b>（http=${esc((led.pipeline || {}).http)}，`
+      + `解析=${esc((led.pipeline || {}).json)}）→ 黑的原因在状态内容，不在链路：`
+      + `${esc(led.blank_reason)}。`);
   }
-  if (led && led.last_fetch !== "ok" && led.last_fetch !== "never") {
-    chains.push(`<b>灯带拉取失败</b>（${esc(led.last_fetch)}，HTTP ${esc(led.http_code || "—")}）`
-      + ` → 与 PC 侧的感知无关：这条链断在“板子拿不到文档”，`
-      + ` 所以 PC 上看一切都正常，只有灯带是黑的。`);
+  if (led && (led.pipeline || {}).http === "failed") {
+    const stage = (led.pipeline || {}).http === "failed" ? "HTTP" : "解析";
+    chains.push(`<b>板子在，但灯带取不到 PC 的文档</b>（${stage} 阶段失败，`
+      + `code=${esc(led.http_code)}）→ 与 PC 侧的感知无关：`
+      + `这条链断在“板子拿不到文档”，所以 PC 上看一切都正常，只有灯带是黑的。`);
   }
-  if (board && board.certainty !== "observed") {
+  if (led && (led.pipeline || {}).http === "not-reached") {
+    chains.push(`<b>板子没有发起拉取</b>（http 阶段未执行）→ 要么 Wi-Fi 断了，`
+      + `要么灯带任务没在跑。看 <code>led.status</code> = <code>${esc(led.status || "—")}</code>。`);
+  }
+  if (board && board.certainty === "unknown") {
     chains.push(`<b>板子不可达</b> → 灯带、道闸、地磁、RFID、Beacon 全部无从得知。`
       + ` 本页此时只报“未知”，不猜。`);
   }
-  if (!chains.length) {
-    chains.push(doc
-      ? "当前读数没有构成任何已知的故障传导链。"
-      : "诊断数据不可用，无法推断任何传导链。");
+  if (board && board.certainty === "invalid") {
+    chains.push(`<b>板子回答了，但内容不是诊断契约</b>（${esc(board.reason)}）→ `
+      + `通常是地址指到了别的设备或编译版本不匹配。这不是“板子正常”。`);
   }
-  $("chains").innerHTML = chains.map(c => `<div class="note small">${c}</div>`).join("");
+
+  let html = chains.map(c => `<div class="note small">${c}</div>`).join("");
+  if (notEvidence.length) {
+    html += `<div class="note small"><b>以下分区不是当前证据，未参与上面的推断：</b>`
+      + `${notEvidence.join("、")}。要判断现在，需要一次新的观测。</div>`;
+  }
+  if (!html) {
+    html = `<div class="note small">${doc
+      ? "当前读数没有构成任何已知的故障传导链。"
+      : "诊断数据不可用，无法推断任何传导链。"}</div>`;
+  }
+  $("chains").innerHTML = html;
 }
 
 /* ---- polling ------------------------------------------------------------ */

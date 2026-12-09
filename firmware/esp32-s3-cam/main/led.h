@@ -65,19 +65,52 @@ const char *led_status(void);
  * Read-only: copies counters. It does not fetch anything and does not touch RMT.
  */
 typedef struct {
-    const char *status;          /* led_status(), the existing one */
-    const char *fetch;           /* ok / http / json / spots / stale / no-data / disabled */
-    int http_code;               /* last HTTP status, 0 if the request never got one */
-    int64_t last_attempt_ms;     /* age of the last fetch attempt, -1 = never */
-    int64_t last_fetch_ok_ms;    /* age of the last successful fetch, -1 = never */
-    int64_t last_parse_ok_ms;    /* age of the last successful parse, -1 = never */
-    int64_t document_ts;         /* the timestamp the document itself carried, -1 = none */
-    int64_t document_age_ms;     /* board clock now - that timestamp, -1 = unknown */
-    char url[192];               /* the URL actually being polled (the discovered one when live) */
+    const char *status;          /* led_status(): ok / stale / no-data / disabled */
+
+    /*
+     * The state-document pipeline, one field per stage. They are separate because they are
+     * separate facts: a 200 response that is not JSON, JSON without a "spots" object, a
+     * document that has stopped moving, and a request that never connected are four
+     * different problems with four different fixes.
+     *
+     *   -1 = this stage was not reached in the last pass (an earlier one failed)
+     *    0 = reached and failed
+     *    1 = reached and succeeded
+     */
+    int http_ok;
+    int http_code;               /* 0 = no response at all */
+    int json_ok;
+    int spots_ok;
+    int fresh_ok;
+
+    /* The route document is a second request to a second URL. It gets its own answer: a
+     * missing route costs only the yellow target, a missing state document costs everything. */
+    int route_http_ok;
+    int route_ok;
+
+    /* Monotonic ages, computed on this device. -1 = never. The PC's clock is not consulted. */
+    int64_t last_attempt_ms;
+    int64_t last_http_ok_ms;
+    int64_t last_json_ok_ms;
+    int64_t last_spots_ok_ms;
+    int64_t document_ts_changed_ms;   /* since the document's timestamp last moved */
+
+    /* The raw timestamp the document carried, exactly as it appeared. Its age is not
+     * computed here: that would mean subtracting the PC's wall clock from ours, and the two
+     * are not synchronised. */
+    int64_t document_ts;
+
     const char *mode;            /* business / dark-unknown / dark-stale / dark-disabled */
     const char *blank_reason;    /* "" when the output is not dark */
-    int bays_known, bays_empty, bays_occupied, bays_other;
-    int transmit_ok;             /* last RMT transmit returned ESP_OK */
+    int bays_known, bays_empty, bays_occupied, bays_unknown, bays_navigation;
+
+    /* The wire. -1 = never transmitted, so "not sent" is never reported as "sent fine". */
+    int rmt_ok;
+    int rmt_failures;
+    int transmit_attempts;
+
+    char url[192];
+    char route_url[192];
 } led_diag_t;
 
 void led_diag(led_diag_t *out);

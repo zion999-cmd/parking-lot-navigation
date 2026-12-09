@@ -57,6 +57,16 @@ static int put_json_string(char *out, size_t size, const char *value)
     return n;
 }
 
+/* -1 not reached, 0 failed, 1 succeeded. "not reached" must not read as "failed". */
+static const char *stage_name(int value)
+{
+    if (value < 0) {
+        return "not-reached";
+    }
+    return value ? "ok" : "failed";
+}
+#define _stage(x) stage_name(x)
+
 static const char *certainty_name(diag_certainty_t c)
 {
     switch (c) {
@@ -126,9 +136,28 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     APPEND(",\"vsync\":{");
     if (s->cam_vsync_measured) {
         APPEND("\"rising\":%u", (unsigned)s->cam_vsync_rising);
+        APPEND(",\"falling\":%u", (unsigned)s->cam_vsync_falling);
         APPEND(",\"intervals\":%u", (unsigned)s->cam_vsync_intervals);
-        APPEND(",\"min_us\":%u", (unsigned)s->cam_vsync_min_us);
-        APPEND(",\"max_us\":%u", (unsigned)s->cam_vsync_max_us);
+        /* Three separate numbers. min is null until an interval exists: a zero minimum would
+         * read as "measured 0 us", which no camera can produce. */
+        if (s->cam_vsync_intervals) {
+            APPEND(",\"avg_us\":%u",
+                   (unsigned)(s->cam_vsync_total_us / s->cam_vsync_intervals));
+        } else {
+            APPEND(",\"avg_us\":null");
+        }
+        APPEND(",\"min_us\":");
+        if (s->cam_vsync_intervals) {
+            APPEND("%u", (unsigned)s->cam_vsync_min_us);
+        } else {
+            APPEND("null");
+        }
+        APPEND(",\"max_us\":");
+        if (s->cam_vsync_intervals) {
+            APPEND("%u", (unsigned)s->cam_vsync_max_us);
+        } else {
+            APPEND("null");
+        }
         APPEND(",\"certainty\":\"known\"");
     } else {
         APPEND("\"rising\":null,\"intervals\":null,\"min_us\":null,\"max_us\":null");
@@ -138,42 +167,60 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     APPEND("}},");
 
     APPEND("\"led\":{");
-    APPEND("\"status\":");              n += put_json_string(out + n, size - (size_t)n, s->led_status ? s->led_status : "");
-    APPEND(",\"url\":");                n += put_json_string(out + n, size - (size_t)n, s->led_url);
-    APPEND(",\"last_fetch\":");
-    n += put_json_string(out + n, size - (size_t)n, s->led_fetch ? s->led_fetch : "");
+    APPEND("\"status\":");            n += put_json_string(out + n, size - (size_t)n, s->led_status ? s->led_status : "");
+    APPEND(",\"url\":");              n += put_json_string(out + n, size - (size_t)n, s->led_url);
+    APPEND(",\"route_url\":");        n += put_json_string(out + n, size - (size_t)n, s->led_route_url);
+    /*
+     * One object per stage rather than one combined status. "not reached" is -1 and renders
+     * as null with certainty unknown, so a request that never happened is not reported as a
+     * request that failed.
+     */
+    APPEND(",\"pipeline\":{");
+    APPEND("\"http\":\"%s\",", _stage(s->led_http_ok));
+    APPEND("\"json\":\"%s\",", _stage(s->led_json_ok));
+    APPEND("\"spots\":\"%s\",", _stage(s->led_spots_ok));
+    APPEND("\"fresh\":\"%s\"", _stage(s->led_fresh_ok));
+    APPEND("}");
     APPEND(",\"http_code\":%d", s->led_http_code);
-    APPEND(",\"last_attempt_age_ms\":");
-    n += put_age(out, size, n, s->led_last_attempt_age_ms);
-    APPEND(",\"last_fetch_ok_age_ms\":");
-    n += put_age(out, size, n, s->led_last_fetch_ok_age_ms);
-    APPEND(",\"last_parse_ok_age_ms\":");
-    n += put_age(out, size, n, s->led_last_parse_ok_age_ms);
+    APPEND(",\"route\":{\"http\":\"%s\",\"parsed\":\"%s\"}",
+           _stage(s->led_route_http_ok), _stage(s->led_route_ok));
+    APPEND(",\"last_attempt_age_ms\":");  n += put_age(out, size, n, s->led_last_attempt_ms);
+    APPEND(",\"last_http_ok_age_ms\":");  n += put_age(out, size, n, s->led_last_http_ok_ms);
+    APPEND(",\"last_json_ok_age_ms\":");  n += put_age(out, size, n, s->led_last_json_ok_ms);
+    APPEND(",\"last_spots_ok_age_ms\":"); n += put_age(out, size, n, s->led_last_spots_ok_ms);
+    APPEND(",\"doc_ts_changed_age_ms\":"); n += put_age(out, size, n, s->led_doc_ts_changed_ms);
     APPEND(",\"document_ts\":");
     if (s->led_doc_ts < 0) {
         APPEND("null");
     } else {
         APPEND("%lld", (long long)s->led_doc_ts);
     }
-    APPEND(",\"document_age_ms\":");
-    n += put_age(out, size, n, s->led_doc_age_ms);
-    APPEND(",\"mode\":");
-    n += put_json_string(out + n, size - (size_t)n, s->led_mode ? s->led_mode : "");
-    APPEND(",\"blank_reason\":");
-    n += put_json_string(out + n, size - (size_t)n, s->led_blank_reason ? s->led_blank_reason : "");
-    APPEND(",\"bays\":{\"known\":%d,\"empty\":%d,\"occupied\":%d,\"other\":%d}",
-           s->led_bays_known, s->led_bays_empty, s->led_bays_occupied, s->led_bays_other);
-    APPEND(",\"transmit_ok\":%s", s->led_transmit_ok ? "true" : "false");
     /*
-     * The distinction the whole section exists for. "mode" is what the firmware computed
-     * it should show; whether any photon left the strip is a separate claim that a
-     * one-wire protocol with no feedback cannot make.
+     * Deliberately absent: an age computed by subtracting the document's timestamp from this
+     * device's clock. The PC's wall clock and ours are not synchronised, so that difference
+     * is not an age - it is a number with the shape of one. The board reports its own
+     * monotonic age for "when did the timestamp last move", which needs no agreement
+     * between the two clocks, and leaves the raw timestamp for the reader to compare.
+     */
+    APPEND(",\"document_age_ms\":null");
+    APPEND(",\"document_age_reason\":\"the board's clock and the PC's are not synchronised; "
+           "use doc_ts_changed_age_ms\"");
+    APPEND(",\"mode\":");             n += put_json_string(out + n, size - (size_t)n, s->led_mode ? s->led_mode : "");
+    APPEND(",\"blank_reason\":");     n += put_json_string(out + n, size - (size_t)n, s->led_blank_reason ? s->led_blank_reason : "");
+    APPEND(",\"bays\":{\"known\":%d,\"empty\":%d,\"occupied\":%d,\"unknown\":%d,\"navigation\":%d}",
+           s->led_bays_known, s->led_bays_empty, s->led_bays_occupied,
+           s->led_bays_unknown, s->led_bays_navigation);
+    APPEND(",\"rmt\":{\"ok\":"); n += put_age(out, size, n, s->led_rmt_ok < 0 ? -1 : s->led_rmt_ok);
+    APPEND(",\"failures\":%d}", s->led_rmt_failures);
+    /*
+     * The distinction the section exists for. "mode" is what the firmware computed it should
+     * show; whether any photon left the strip is a separate claim that a one-wire protocol
+     * with no feedback cannot make.
      */
     APPEND(",\"output\":{\"computed\":\"%s\",\"physically_verified\":false,"
-           "\"reason\":\"WS2812 has no read-back; no photodiode or camera-based check is installed\"}",
+           "\"reason\":\"WS2812 has no read-back; no photodiode or camera-based check is installed\"}}",
            s->led_mode ? s->led_mode : "");
-    APPEND("},");
-
+    APPEND(",");              /* the output object closes with }}, so only a comma */
     APPEND("\"gate\":{");
     APPEND("\"state\":");               n += put_json_string(out + n, size - (size_t)n, s->gate_state ? s->gate_state : "");
     APPEND(",\"switch\":{\"level\":%s,\"debounced\":%s}",
@@ -191,18 +238,30 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
 
     APPEND("\"rfid\":{");
     APPEND("\"state\":");               n += put_json_string(out + n, size - (size_t)n, s->rfid_state ? s->rfid_state : "");
-    APPEND(",\"reads\":%u", (unsigned)s->rfid_reads);
-    APPEND(",\"last_read_age_ms\":");
-    n += put_age(out, size, n, s->rfid_last_read_age_ms);
+    APPEND(",\"last_round\":");         n += put_json_string(out + n, size - (size_t)n, s->rfid_last_round ? s->rfid_last_round : "never");
+    APPEND(",\"last_round_ok\":");
+    if (s->rfid_last_round_ok < 0) {
+        APPEND("null");
+    } else {
+        APPEND("%s", s->rfid_last_round_ok ? "true" : "false");
+    }
+    APPEND(",\"last_round_age_ms\":");
+    n += put_age(out, size, n, s->rfid_last_round_age_ms);
+    APPEND(",\"tags\":%d", s->rfid_tags);
+    /* Cumulative counters, labelled as history so they are not read as current health. */
+    APPEND(",\"history\":{\"polls\":%u,\"errors\":%u}",
+           (unsigned)s->rfid_polls, (unsigned)s->rfid_errors);
     APPEND("},");
 
     APPEND("\"mag\":{");
     APPEND("\"state\":");               n += put_json_string(out + n, size - (size_t)n, s->mag_state ? s->mag_state : "");
     APPEND(",\"channels\":%d", s->mag_channels);
-    APPEND(",\"reads\":%u", (unsigned)s->mag_reads);
-    APPEND(",\"errors\":%u", (unsigned)s->mag_errors);
-    APPEND(",\"last_read_age_ms\":");
-    n += put_age(out, size, n, s->mag_last_read_age_ms);
+    APPEND(",\"ok_channels\":%d", s->mag_ok_channels);
+    APPEND(",\"failing_channels\":%d", s->mag_failing_channels);
+    APPEND(",\"last_ok_age_ms\":");
+    n += put_age(out, size, n, s->mag_last_ok_age_ms);
+    APPEND(",\"history\":{\"reads\":%u,\"errors\":%u}",
+           (unsigned)s->mag_reads, (unsigned)s->mag_errors);
     APPEND("}");
 
     /* The page needs to say "this document is from now" without trusting the HTTP layer. */

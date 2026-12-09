@@ -268,22 +268,11 @@ def test_S10_a_broken_board_does_not_break_the_pc_sections(tmp_path):
 def test_S10_the_board_is_polled_on_a_budget(tmp_path):
     """A page left open must not turn into a flood against a one-frame-queue camera."""
     poller = diagnostics.BoardPoller("http://127.0.0.1:9", timeout=0.3)
-    start = time.time()
     for _ in range(10):
         poller.snapshot()
-    elapsed = time.time() - start
-    assert poller.requests <= 10
-    # With BOARD_CACHE_S=1 and a failure every time, ten immediate calls are ten tries;
-    # the assertion that matters is that the cache prevents more than one per second when
-    # the board answers. Simulate a fast answer instead.
-    good = diagnostics.BoardPoller("http://127.0.0.1:9", timeout=0.1)
-    good._document = {"schema": "p0015.diag/1"}
-    good._fetched_at = time.time()
-    before = good.requests
-    for _ in range(10):
-        got = good.snapshot()
-        assert got["certainty"] == "observed"
-    assert good.requests == before, "1 秒内重复调用必须复用缓存，不能重新请求"
+    # Ten immediate calls, one request: the failures share the same one-second budget as
+    # successes, so a dead board cannot be turned into a request storm.
+    assert poller.requests == 1, poller.requests
 
 
 def test_S10_board_failure_after_success_reports_failure_not_the_old_values():
@@ -337,6 +326,7 @@ def test_S6_board_beacon_counters_are_the_boards_own(tmp_path):
     }
     poller = diagnostics.BoardPoller("http://board")
     poller._document = board_doc
+    poller._requested_host = "http://board"
     poller._fetched_at = time.time()
     got = poller.snapshot()
     assert got["data"]["beacon"]["count"] == 0

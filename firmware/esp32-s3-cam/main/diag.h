@@ -64,28 +64,41 @@ typedef struct {
     /* Passive taps. Without the driver patch these are zero, and zero means "not
      * measured", not "no edges" - the formatter says so. */
     uint32_t cam_vsync_rising;
+    uint32_t cam_vsync_falling;
     uint32_t cam_vsync_intervals;
-    uint32_t cam_vsync_min_us;
+    uint64_t cam_vsync_total_us;
+    uint32_t cam_vsync_min_us;      /* 0 when no interval has been recorded yet */
     uint32_t cam_vsync_max_us;
-    int cam_vsync_measured;         /* 0 = the tap is not compiled in */
+    int cam_vsync_measured;         /* 0 = the tap is not compiled in; nothing below is a reading */
 
     /* -- LED ------------------------------------------------------------ */
+    /*
+     * The pipeline, stage by stage. -1 not reached, 0 failed, 1 succeeded.
+     * Fetching, parsing, finding "spots", finding the document fresh and transmitting are
+     * five different facts; reporting them as one status is what made a black strip with a
+     * healthy fetch indistinguishable from a strip that could not reach the PC.
+     */
     const char *led_status;         /* existing led_status(): ok/stale/no-data/disabled */
     char led_url[192];              /* the URL actually being polled */
-    const char *led_fetch;          /* ok / http / json / spots / stale / no-data */
-    int led_http_code;              /* 0 = not a transport failure */
-    int64_t led_last_attempt_age_ms;
-    int64_t led_last_fetch_ok_age_ms;    /* -1 = never */
-    int64_t led_last_parse_ok_age_ms;    /* -1 = never */
-    int64_t led_doc_ts;                  /* the document's own timestamp, -1 = none */
-    int64_t led_doc_age_ms;              /* now - doc_ts, -1 if unknown */
+    char led_route_url[192];        /* the second request, kept separate on purpose */
+    int led_http_ok;
+    int led_http_code;              /* 0 = no response at all */
+    int led_json_ok;
+    int led_spots_ok;
+    int led_fresh_ok;
+    int led_route_http_ok;
+    int led_route_ok;
+    int64_t led_last_attempt_ms;    /* monotonic ages on this device; -1 = never */
+    int64_t led_last_http_ok_ms;
+    int64_t led_last_json_ok_ms;
+    int64_t led_last_spots_ok_ms;
+    int64_t led_doc_ts_changed_ms;  /* since the document's timestamp last moved */
+    int64_t led_doc_ts;             /* the raw number the document carried; -1 = none */
     const char *led_mode;           /* business / dark-unknown / dark-stale / disabled */
     const char *led_blank_reason;   /* "" when it is not dark */
-    int led_bays_known;             /* bays the document named */
-    int led_bays_empty;
-    int led_bays_occupied;
-    int led_bays_other;             /* UNKNOWN or missing: drawn dark */
-    int led_transmit_ok;            /* last RMT transmit succeeded */
+    int led_bays_known, led_bays_empty, led_bays_occupied, led_bays_unknown, led_bays_navigation;
+    int led_rmt_ok;                 /* -1 never transmitted, 0 last transmit failed, 1 ok */
+    int led_rmt_failures;
 
     /* -- gate ----------------------------------------------------------- */
     const char *gate_state;         /* off/closed/opening/open/closing */
@@ -97,14 +110,27 @@ typedef struct {
     int gate_arm_confirmed;         /* 0: the pulse is a command, not a position */
 
     /* -- readers -------------------------------------------------------- */
-    const char *rfid_state;         /* ok / absent / error / stale */
-    uint32_t rfid_reads;
-    int64_t rfid_last_read_age_ms;
-    const char *mag_state;
-    uint32_t mag_reads;
-    uint32_t mag_errors;
-    int64_t mag_last_read_age_ms;
+    /*
+     * Current health first, history second. A cumulative error ratio cannot say whether the
+     * reader is working now; the last round's outcome and its age can. "no tag" and "reader
+     * broken" are different answers and both are sayable.
+     */
+    const char *rfid_state;         /* tag-present / no-tag / error / no-data / absent */
+    const char *rfid_last_round;    /* ok / timeout / select / never */
+    int rfid_last_round_ok;         /* -1 never, 0 failed, 1 ok */
+    int64_t rfid_last_round_age_ms;
+    int rfid_tags;
+    uint32_t rfid_polls;            /* history */
+    uint32_t rfid_errors;
+
+    const char *mag_state;          /* ok / degraded / error / absent */
     int mag_channels;
+    /* Per channel: one dead sensor of four is a different problem from four dead ones. */
+    int mag_ok_channels;
+    int mag_failing_channels;
+    int64_t mag_last_ok_age_ms;     /* the freshest channel's last success, -1 = never */
+    uint32_t mag_reads;             /* history */
+    uint32_t mag_errors;
 } diag_snapshot_t;
 
 /**

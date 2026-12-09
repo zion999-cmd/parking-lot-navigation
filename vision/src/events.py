@@ -13,21 +13,33 @@ about *changes*, and the ones that matter here are transitions:
 So this records a transition only when the value differs from the last one recorded, which
 means the file grows with the number of incidents rather than the number of seconds. The
 longest run we measured had a camera stalling every ~87 s for a day; that is a thousand
-events, not two million, and a thousand events in a ring that keeps the newest 200 is
-still small.
+events, not two million, and a thousand events in a ring that keeps the newest 200 is still
+small.
 
-Two more decisions worth stating:
+Decisions worth stating:
 
-  - **No timestamps from the other side.** Ages are computed where the observation was
-    made. The board's clock is not the PC's clock and neither is synchronised, so an event
-    carries the observer's own time and the age it was told, not a merged timeline.
-  - **Recovery is an observation, not a wait.** An event is emitted when something is
-    *seen* working again - a new frame decoded, a fetch that returned 200 - not when a
-    timer expires. Waiting is not evidence.
+  - **Only observed transitions.** An event is written by whoever saw the change. Nothing is
+    back-filled, so a change that happened while nobody was looking is absent rather than
+    invented. What makes that acceptable is that the observers are processes, not pages:
+    main.py and serve.py run whether or not a browser is open, so an outage is recorded
+    while the tab is closed and is still there when it is opened again.
 
-Storage: one JSON document holding a ring. Rewritten atomically via the same helper the
-contracts use, so a reader never sees half a list. Bounded by count, which is bounded by
-disk too.
+  - **One writer per file.** Two processes appending to one ring would each rewrite the whole
+    document from their own copy and silently drop the other's events. So the files are
+    split by observer - `events.json` written by the vision loop, `events_board.json` written
+    by the web server, which is the only thing that talks to the board - and readers merge
+    them. No lock file, no coordination, no lost events.
+
+  - **No timestamps from the other side.** Ages are computed where the observation was made.
+    The board's clock is not the PC's clock and neither is synchronised, so an event carries
+    the observer's own time.
+
+  - **Recovery is an observation, not a wait.** An event is emitted when something is *seen*
+    working again - a new frame decoded, a fetch that returned 200 - not when a timer
+    expires. Waiting is not evidence.
+
+Storage: one JSON document holding a ring, rewritten atomically via the same helper the
+contracts use, so a reader never sees half a list. Bounded by count, which bounds disk too.
 """
 
 from __future__ import annotations
@@ -44,6 +56,8 @@ MAX_EVENTS = 200
 # Which transitions are worth recording, and what the two ends are called. A whitelist
 # rather than "log everything": a ring of 200 that fills with bay-colour changes would push
 # the outage out of the window, which is the one thing it must not lose.
+#
+# The first name in each pair is the healthy end, which the page uses to colour the event.
 WATCHED = {
     "video": ("frames", "stalled"),
     "video_link": ("connected", "reconnecting"),
@@ -54,6 +68,13 @@ WATCHED = {
     "beacon": ("heard", "silent"),
     "rfid": ("ok", "error"),
     "mag": ("ok", "error"),
+}
+
+# Which observer owns which sources. Not enforced at runtime - it is documentation that the
+# split in the files matches the split in reality, and a test asserts the two agree.
+OWNERS = {
+    "events.json": ("video", "video_link", "publish"),
+    "events_board.json": ("led_fetch", "led_mode", "board_link", "beacon", "rfid", "mag"),
 }
 
 
@@ -67,6 +88,7 @@ class EventLog:
         self._last: Dict[str, str] = {}
         self._dirty = False
         self._write_failures = 0
+        self.generated_at: Optional[float] = None
         if path:
             self._load()
 
@@ -80,7 +102,10 @@ class EventLog:
             return
         events = document.get("events")
         if isinstance(events, list):
-            self._events = events[-self.limit:]
+            self._events = [e for e in events if isinstance(e, dict)][-self.limit:]
+        stamp = document.get("generated_at")
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            self.generated_at = float(stamp)
         # Re-seed "last seen" from the log so a restart does not re-announce everything.
         for event in self._events:
             source = event.get("source")
@@ -91,9 +116,10 @@ class EventLog:
         """Write the ring if anything changed. Returns False if the write failed."""
         if not self.path or not self._dirty:
             return True
+        self.generated_at = time.time()
         document = {
             "schema": "p0015.events/1",
-            "generated_at": int(time.time()),
+            "generated_at": int(self.generated_at),
             "limit": self.limit,
             "events": self._events,
             "write_failures": self._write_failures,
@@ -144,8 +170,8 @@ class EventLog:
         """`[(source, value, reason), ...]` in one call. Handy for a poll loop."""
         written = []
         for item in observations:
-            source, value, reason = (list(item) + ["", ""])[:3]
-            event = self.note(source, value, reason)
+            values = list(item) + ["", ""]
+            event = self.note(values[0], values[1], values[2])
             if event:
                 written.append(event)
         return written
@@ -161,8 +187,95 @@ class EventLog:
     def state(self) -> Dict[str, str]:
         return dict(self._last)
 
+    def source_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for event in self._events:
+            source = event.get("source")
+            counts[source] = counts.get(source, 0) + 1
+        return counts
+
     def __len__(self) -> int:
         return len(self._events)
+
+
+def read_events(path: Optional[str]) -> List[dict]:
+    """Read a log without owning it. Used by the reader side of the split."""
+    events, _stamp = _read(path)
+    return events
+
+
+def _read(path: Optional[str]) -> tuple:
+    if not path:
+        return [], None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return [], None
+    if not isinstance(document, dict):
+        return [], None
+    events = document.get("events")
+    if not isinstance(events, list):
+        return [], None
+    clean = [e for e in events if isinstance(e, dict) and e.get("source") in WATCHED]
+    stamp = document.get("generated_at")
+    return clean[-MAX_EVENTS:], (float(stamp) if isinstance(stamp, (int, float))
+                                 and not isinstance(stamp, bool) else None)
+
+
+class MergedEvents:
+    """Read-only view over the logs several observers each own.
+
+    Deliberately stateless: it reads the files every time it is asked. The first version
+    loaded them once and then answered from memory, so events written after the server
+    started never appeared - the page showed the state of the world at boot, forever.
+
+    This is the reader side of the one-writer-per-file rule, so it must never write.
+    """
+
+    def __init__(self, paths: Iterable[str], limit: int = MAX_EVENTS):
+        self.paths = [p for p in paths if p]
+        self.limit = limit
+        self.path = ", ".join(self.paths)
+
+    def _all(self) -> List[dict]:
+        merged: List[dict] = []
+        for path in self.paths:
+            merged.extend(read_events(path))
+        merged.sort(key=lambda e: e.get("at") or 0)
+        return merged[-self.limit:]
+
+    def events(self, limit: int = 50) -> List[dict]:
+        return self._all()[-limit:][::-1]
+
+    def state(self) -> Dict[str, str]:
+        """The newest value seen for each source, across every file."""
+        state: Dict[str, str] = {}
+        for event in self._all():
+            source = event.get("source")
+            if source and event.get("to"):
+                state[source] = event["to"]
+        return state
+
+    def source_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for event in self._all():
+            source = event.get("source")
+            counts[source] = counts.get(source, 0) + 1
+        return counts
+
+    def last(self, source: str) -> Optional[str]:
+        return self.state().get(source)
+
+    @property
+    def generated_at(self) -> Optional[float]:
+        """The newest file's write time: how old the freshest record is."""
+        stamps = [_read(path)[1] for path in self.paths]
+        usable = [s for s in stamps if s]
+        return max(usable) if usable else None
+
+    def __len__(self) -> int:
+        return len(self._all())
 
 
 def classify_transition(source: str, value: str) -> str:
