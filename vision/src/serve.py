@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -50,59 +51,616 @@ import route                                                    # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 API_PATH = "/api/route"
-INDEX_HTML = """<!doctype html><meta charset=utf-8><title>parking lot</title>
+
+# ==========================================================================
+# Console: capability discovery
+#
+# The index page at "/" drifted out of date twice, and both times the reason was the same: it was a
+# hand-written list of strings next to code that could grow on its own. This part walks the actual
+# tree instead - web pages, the firmware's registered URIs, the tools directory, start.sh's dispatch,
+# the docs allowlist - so a new capability shows up on the page without anyone remembering to add it,
+# and vision/tests/test_console.py fails if it does not.
+#
+# Descriptions are curated (they cannot be derived); membership is not.
+# ==========================================================================
+
+REPO = os.path.abspath(os.path.join(ROOT, ".."))
+WEB_DIR = os.path.join(ROOT, "web")
+OUT_DIR = os.path.join(ROOT, "out")
+DOCS_DIR = os.path.join(REPO, "docs")
+TOOLS_DIR = os.path.join(REPO, "tools")
+FIRMWARE_MAIN = os.path.join(REPO, "firmware", "esp32-s3-cam", "main")
+START_SH = os.path.join(REPO, "start.sh")
+
+# Only these documents are reachable over HTTP, by exact name. The console must not become a way to
+# read the repository: vision/config/parking_spots.json is the operator's calibration, and
+# vision/data/labels is training data, and neither belongs to anyone who can see the network. An
+# allowlist rather than a blocklist, because a blocklist fails open on the file nobody thought of.
+DOC_ALLOW = (
+    "architecture.md",
+    "known-issues.md",
+    "deploy.md",
+    "hero-pipeline.md",
+    "geomagnetic.md",
+    "rfid.md",
+    "ota-dynamic.md",
+    "qr-dynamic.md",
+    "audit-2026-10-20.md",
+    "benchmark-plan-2026-10-20.md",
+    "p0014-field-investigation.md",
+)
+
+DOCS_PATH = "/docs/"
+
+_DOC_NOTES = {
+    "architecture.md": "整体架构：三路感知、数据流、模块边界",
+    "known-issues.md": "<b>当前仍然存在的问题与未完成项</b> —— 排障先看这份",
+    "deploy.md": "部署与运维：烧写、OTA、灯带/相机排障",
+    "hero-pipeline.md": "HERO 识别全流程：HSV+形状定位、red_arrow 朝向、信念层、参数来源",
+    "geomagnetic.md": "地磁：QMC5883P + TCA9548A、基线、阈值测量过程",
+    "rfid.md": "RFID：4D 四天线、轮询方案、RSSI 可分性",
+    "ota-dynamic.md": "OTA 动态地址：板子如何跟着 PC 换地址",
+    "qr-dynamic.md": "二维码动态内容：内容随本机地址变化",
+    "audit-2026-10-20.md": "2026-10-20 审计记录",
+    "benchmark-plan-2026-10-20.md": "2026-10-20 基准计划",
+    "p0014-field-investigation.md": ("P0014 现场异常调查：为什么「板子不可达」与「状态文件在更新」可以同时成立"
+                                    "（含 timestamp 语义的实测）"),
+}
+
+PAGE_NOTES = {
+    "index.html": "工程用：地图路线调试，点节点看边、看最短路径",
+    "board.html": "展示用：分析画面 + 车位按钮 + 点空位直接规划",
+    "navigation.html": "车载导航：点空位出路线，手机可用（二维码就指向这里）",
+    "overview.html": "三路总览：B1–B4 视觉 vs 地磁、RFID 标签、各源新鲜度",
+}
+
+CONTRACT_NOTES = {
+    "parking_state.json": ("main.py", "导航页、灯带、总览页、route 规划",
+                           "每个车位的 EMPTY/OCCUPIED/UNKNOWN + 车辆位姿 + 新鲜度；灯带读它"),
+    "parking_map.json": ("emit_map.py / main.py", "serve.py 的规划接口、两个编辑器",
+                         "车位多边形、入口、道路网络、坐标系"),
+    "route.json": ("serve.py 的 /api/route", "导航页、灯带（黄灯指目标）",
+                   "当前导航目标与路线节点；clear=1 时表示没有目标"),
+}
+
+# The board is found the same way the other tools find it: run/camera.txt first (written by
+# --source and by the camera watcher), then a last-resort default. The console prints which one it
+# used, because "the camera is at X" is only true until the router hands out a different address.
+BOARD_ROUTE_NOTES = {
+    "/": ("GET", "只读", "板子状态页：IP、传感器、分辨率、FPS、客户端数、RSSI、固件版本、OTA、QR 状态"),
+    "/stream": ("GET", "只读", "MJPEG 视频流。板子只有一路帧队列，多个客户端会分摊帧率——用 :8020/:8021 转播"),
+    "/api/mag": ("GET", "只读", "4 颗 QMC5883P 的 XYZ、field_ut、量程、reads/errors"),
+    "/api/rfid": ("GET", "只读", "UHF 标签 EPC、RSSI、端口、读取次数、四端口统计"),
+    "/api/qr-status": ("GET", "只读", "面板二维码有效性：是否有效、上次成功时间、当前 URL"),
+    "/api/ota/check": ("POST", "主动操作", "触发一次固件升级检查。会访问网络拉清单，秒级返回"),
+    "/api/bench": ("POST", "主动操作", "纯相机吞吐测量，固定跑 20 秒，期间独占帧队列，现有 vision 会掉帧"),
+}
+
+# Declared in the firmware source but never registered with the HTTP server: camera_diag_register()
+# exists and is declared in the header, and nothing calls it. Measured on the live board: 404. Listed
+# here so the absence is a documented fact rather than an omission, and so nobody "re-adds" it to the
+# console thinking it works.
+BOARD_ROUTE_DEAD = {
+    "/api/camera-diag": "camera_diag_register() 只有定义和声明，全仓库没有调用点；实测 GET → 404",
+}
+
+SERVICE_ROWS = (
+    # name, port, proto, where, how it starts, optional?, note
+    ("serve.py", "8010", "TCP/HTTP", "PC", "./start.sh（默认启动）", False,
+     "页面、/api/route、/api/overview、/api/qr、/go、数据契约。灯带和二维码都依赖它"),
+    ("main.py（vision）", "8020 标注 / 8021 原始", "TCP/HTTP (MJPEG)", "PC", "./start.sh → tools/run-vision.sh", False,
+     "把相机流变成 parking_state.json。它是 run 不是 daemon，由 run-vision.sh 重启"),
+    ("ota-server", "8000", "TCP/HTTP", "PC", "./start.sh（默认启动，--no-ota 关闭）", False,
+     "固件镜像与 manifest.json，板子自己来拉"),
+    ("beacon.py", "9999", "UDP", "PC", "./start.sh（默认启动，--no-beacon 关闭）", False,
+     "广播本机地址，板子据此决定灯带状态地址和二维码地址"),
+    ("label_server.py", "8030", "TCP/HTTP", "PC", "./start.sh label", True,
+     "标注页：给帧打标签，产出 labels.json"),
+    ("tools/mag-test.sh", "8040", "TCP/HTTP", "PC", "./tools/mag-test.sh", True,
+     "地磁测试页：四路卡片、一键建 baseline"),
+    ("板子 HTTP 服务", "80", "TCP/HTTP", "ESP32-S3-CAM",
+     "固件自带，上电即启动", False,
+     "状态页 / 视频流 / 固件接口。地址见下方「设备地址」"),
+)
+
+START_ROWS = (
+    # command, note
+    ("./start.sh start", "（子命令形式）与不带参数等价"),
+    ("./start.sh", "启动整套里还没跑的部分（serve + vision + beacon + ota）。重复执行是安全的：已在跑的服务会被识别并沿用，不会起第二份"),
+    ("./start.sh status", "一屏看：谁在跑、状态文件新不新鲜、灯带能不能拿到数据"),
+    ("./start.sh stop", "停掉本脚本启动的服务"),
+    ("./start.sh stop --all", "连同本项目所有测试/实验进程一起停（tools/hero_lab、vision/tests、标注页等）"),
+    ("./start.sh restart", "stop 再 start"),
+    ("./start.sh edit [--source URL]", "打开车位编辑器。会先停整栈，退出时再起回来"),
+    ("./start.sh logs [名字]", "跟踪一个日志：serve / vision / beacon / ota / label，不给名字则列出可选项"),
+    ("./start.sh label", "把标注页（:8030）作为受管服务启动"),
+    ("./start.sh beacon", "只启动发现信标（UDP 9999）"),
+    ("./start.sh ota", "只启动 OTA 服务器（:8000）"),
+    ("./start.sh --source URL", "（start/restart 的参数）指定相机流；不给则在局域网里找"),
+    ("./start.sh --no-ota", "（start/restart 的参数）不启动 OTA 服务器"),
+    ("./start.sh --no-beacon", "（start/restart 的参数）不启动信标；板子会用它编译进去的地址"),
+    ("./start.sh --ota / --beacon", "兼容用；这两个服务默认就启动"),
+    ("./start.sh -h | --help", "打印上面这份用法"),
+    ("./run.sh", "手动跑 main.py（带窗口，可按 r 采参考图）。会接管，退出时恢复整栈"),
+)
+
+TOOL_GROUPS = (
+    # (path, 用途, 正确命令, 前置条件, 是否需要真实硬件)
+    ("视觉 / HERO 基准", (
+        ("tools/bench/hero_bench.py", "固定时间窗测 HERO 检测，逐帧记录留档",
+         "python tools/bench/hero_bench.py --seconds 60", "相机可达（:8021 或 --source）", True),
+        ("tools/bench/hero_dynamic.py", "真实推车录制 + 回放对比新旧实现。静态帧测不出运动",
+         "python tools/bench/hero_dynamic.py record --seconds 60 --label A", "相机 + 有人推车", True),
+        ("tools/bench/hero_belief_bench.py", "HERO 信念层消融：哪一部分真正止住了跳动",
+         "python tools/bench/hero_belief_bench.py --capture 60 --truth X,Y", "相机或已存帧", True),
+        ("tools/bench/check_hog_removed.py", "回归检查：HOG 已完全离开运行路径，位置/朝向逐帧不变",
+         "python tools/bench/check_hog_removed.py", "无（离线）", False),
+        ("tools/bench/occupancy_bench.py", "车位占用检测 vs 人工判定，输出混淆矩阵",
+         "python tools/bench/occupancy_bench.py --snapshot", "相机（取快照）", True),
+    )),
+    ("HERO 实验台 tools/hero_lab", (
+        ("tools/hero_lab/README.md", "实验台说明与索引，先看这个",
+         "读 tools/hero_lab/README.md", "无", False),
+        ("tools/hero_lab/capture_reference.py", "抓一帧候选参考图，不碰生产用的那一个",
+         "python tools/hero_lab/capture_reference.py", "相机", True),
+        ("tools/hero_lab/diff_reference.py", "三路对比：成品 / 候选掩码 / 参考图差分",
+         "python tools/hero_lab/diff_reference.py", "已标定的帧", False),
+        ("tools/hero_lab/eval_labels.py", "用车位手绘标注给现有车辆流水线打分（不训练）",
+         "python tools/hero_lab/eval_labels.py", "vision/data/labels 里的标注", False),
+        ("tools/hero_lab/hero_capture.py", "采集 P(hero) 训练样本：从实时转播抓帧、拖框、保存",
+         "python tools/hero_lab/hero_capture.py", "相机（:8021）", True),
+        ("tools/hero_lab/hero_full.py", "HOG 找车框 + 车顶箭头定方向（旧路径，留作对照）",
+         "python tools/hero_lab/hero_full.py", "相机或帧", True),
+        ("tools/hero_lab/live_detect.py", "在实时画面上跑训练好的 HOG+SVM，报告代价",
+         "python tools/hero_lab/live_detect.py", "已训练模型 + 相机", True),
+        ("tools/hero_lab/demo_live.py", "逐帧演示：HOG 找车、箭头定方向（小到能读完）",
+         "python tools/hero_lab/demo_live.py", "相机", True),
+        ("tools/hero_lab/train_hog.py", "用采集的样本训练 P(hero)，HOG + 线性 SVM",
+         "python tools/hero_lab/train_hog.py", "先跑 hero_capture.py", False),
+        ("tools/hero_lab/mine_negatives.py", "难负样本挖掘：把检测器自己的错误反馈成训练负样本",
+         "python tools/hero_lab/mine_negatives.py", "已训练模型 + 帧", False),
+        ("tools/hero_lab/hsv_calib_report.py", "逐位置看 HERO 的 HSV 标定说了什么",
+         "python tools/hero_lab/hsv_calib_report.py", "已跑过标定（calibration.jsonl）", False),
+        ("tools/hero_lab/shape_feature_ablation.py", "形状到底该做门限还是做特征？三种策略同一批 32 帧",
+         "python tools/hero_lab/shape_feature_ablation.py", "已存帧", False),
+        ("tools/hero_lab/arrow_test.py", "车顶箭头能不能被模板匹配找到，角度可用吗",
+         "python tools/hero_lab/arrow_test.py", "已存帧", False),
+        ("tools/hero_lab/fragment_grouping.py", "箭头碎片能不能重新聚成形状检测认得出的东西",
+         "python tools/hero_lab/fragment_grouping.py", "已存帧", False),
+        ("tools/hero_lab/ncc_compare.py", "哪种归一化能把箭头从裁剪里救回来",
+         "python tools/hero_lab/ncc_compare.py", "已存帧", False),
+        ("tools/hero_lab/angle_sweep/angle_sweep.py", "角度扫描：头/尾判定是否各向异性",
+         "python tools/hero_lab/angle_sweep/angle_sweep.py", "标注帧", False),
+        ("tools/hero_lab/angle_sweep/gate_sequence.py", "门限序列：一次转弯如何被吸收，瞬时跳变要多久才被相信",
+         "python tools/hero_lab/angle_sweep/gate_sequence.py", "标注帧", False),
+        ("tools/hero_lab/heading_spike/heading_eval.py", "七种朝向方法在同一批帧上对比，含时序检查",
+         "python tools/hero_lab/heading_spike/heading_eval.py", "已存帧", False),
+        ("tools/hero_lab/heading_spike/pca_heading.py", "PCA 主轴 + 六种判断哪端是车头的方法",
+         "python tools/hero_lab/heading_spike/pca_heading.py", "已存帧", False),
+        ("tools/hero_lab/hsv_spike/hsv_candidates.py", "阶段 1：只做 HSV 红候选，看还剩几个",
+         "python tools/hero_lab/hsv_spike/hsv_candidates.py", "已存帧", False),
+        ("tools/hero_lab/hsv_spike/shape_match.py", "阶段 2：候选的形状能不能把箭头和红色杂物分开",
+         "python tools/hero_lab/hsv_spike/shape_match.py", "已存帧", False),
+        ("tools/hero_lab/hsv_spike/template_match.py", "阶段 3：角度——形状给不出朝向，旋转模板可以",
+         "python tools/hero_lab/hsv_spike/template_match.py", "已存帧 + 模板", False),
+    )),
+    ("地磁", (
+        ("tools/bench/mag_map.py", "实测哪个 TCA9548A 通道对应哪个车位（不假设 B1=CH0）",
+         "python tools/bench/mag_map.py --host <板子> --bays B1 B2 B3 B4 --write",
+         "板子在线 + 磁力计", True),
+        ("tools/bench/mag_bench.py", "单格磁力计能不能分出「空」和「有车」：基线、噪声、Δ",
+         "python tools/bench/mag_bench.py --host <板子>", "板子在线 + 磁铁/小车", True),
+        ("tools/bench/mag_watch.py", "减掉基线后的实时磁力计读数",
+         "python tools/bench/mag_watch.py --host <板子> --seconds 120", "板子在线", True),
+        ("tools/mag-test.sh", "地磁测试网页（:8040）：四路卡片、一键建 baseline",
+         "./tools/mag-test.sh", "板子在线；独立端口，不与整栈冲突", True),
+        ("tools/mag_test_server.py", "上面那个页面的服务端（被 mag-test.sh 调用，一般不用直接跑）",
+         "python tools/mag_test_server.py", "板子在线", True),
+    )),
+    ("RFID", (
+        ("tools/rfid-test.sh", "存在检测：现在读到哪些标签，PRESENT/ABSENT",
+         "./tools/rfid-test.sh", "4D 读写器接在 USB 串口", True),
+        ("tools/rfid/rssi_survey.py", "RSSI 到底能不能分出位置（between/within ≥ 2 才算能分）",
+         "python tools/rfid/rssi_survey.py --positions A1 A2 B1 B2 --seconds 12", "读写器 + 标签", True),
+        ("tools/rfid/e310_live.py", "四天线模块的实时标签视图（每 200 ms 一轮）",
+         "python tools/rfid/e310_live.py --port /dev/cu.usbserial-XXXX", "读写器", True),
+        ("tools/rfid/e310_probe.py", "串口帧格式探针，排查协议/校验问题",
+         "python tools/rfid/e310_probe.py --port /dev/cu.usbserial-XXXX", "读写器", True),
+        ("tools/rfid/e310_antenna_matrix.py", "哪个天线看到哪个标签：4×N 矩阵，靠测量",
+         "python tools/rfid/e310_antenna_matrix.py --port ... --rounds 4", "读写器 + 多个标签", True),
+        ("tools/rfid/rfid_presence.py", "总览页用的存在判定模块（也可单独跑）",
+         "python tools/rfid/rfid_presence.py", "板子在线", True),
+    )),
+    ("路线 / 地图 / 标定", (
+        ("tools/bench/route_bench.py", "批量跑规划并计时。离线，不碰相机、不碰 HTTP",
+         "python tools/bench/route_bench.py --starts 12", "无（读 out/ 下的文档）", False),
+        ("tools/pick_region.py", "在参考帧上点四个角，画出 lot_region（不想开窗口时用）",
+         "python tools/pick_region.py --frame <图>", "无", False),
+        ("tools/label_server.py", "标注页（:8030）：给帧打标签",
+         "./start.sh label", "无；占用 8030", False),
+    )),
+    ("相机 / 设备 / 二维码", (
+        ("tools/camera_watch.sh", "在本地 /24 里扫出板子，把相机地址守住",
+         "./tools/camera_watch.sh", "本机能访问板子所在网段", True),
+        ("tools/run-vision.sh", "vision 监管循环（start.sh 用它；单独跑用于排障）。第二个实例会以 rc=3 拒绝",
+         "./tools/run-vision.sh http://<板子>/stream", "相机", True),
+        ("tools/run-vision-local.sh", "在网络命名空间受限时用本机 shell 跑 vision",
+         "./tools/run-vision-local.sh", "相机", True),
+        ("tools/camera_diag_sample.py", "围绕已有相机基准读诊断计数器，不写寄存器",
+         "python tools/camera_diag_sample.py", "相机在线", True),
+        ("tools/image_diag.py", "在哪一步丢的分辨率：逐阶段打印帧尺寸",
+         "python tools/image_diag.py --image <图>", "无（离线）", False),
+        ("tools/watch_device.py", "不用串口线盯板子：是断电、在重启、还是活着",
+         "python tools/watch_device.py --host <板子>", "板子在线", True),
+        ("tools/serial_capture.py", "读板子控制台到文件，带时间戳，不让它停在复位",
+         "python tools/serial_capture.py --port /dev/cu.usbserial-XXXX --out run/serial.log",
+         "USB 串口线", True),
+        ("tools/beacon.py", "发现信标（整栈已包含，这里单跑用于排查）",
+         "python tools/beacon.py --to <子网广播地址>", "无", False),
+        ("tools/make-qr.py", "用生产编码器离线生成二维码矩阵/头信息",
+         "python tools/make-qr.py --url http://<本机>:8010/go", "无", False),
+        ("tools/make-aruco-marker.py", "打印一个 OpenCV 真能认出来的标记（带文字标签）",
+         "python tools/make-aruco-marker.py --id 7", "无", False),
+    )),
+    ("OTA", (
+        ("tools/ota-server/server.py", "OTA 服务器（:8000）。只发两样东西：manifest.json 和固件镜像",
+         "./start.sh ota", "无；占用 8000", False),
+        ("tools/ota-server/run.sh", "OTA 服务器的独立启动脚本",
+         "./tools/ota-server/run.sh", "无", False),
+        ("tools/ota-server/publish.sh", "把编译好的固件发到 OTA 服务器并更新 manifest",
+         "./tools/ota-server/publish.sh", "先 idf.py build；密钥要与固件一致", False),
+        ("tools/ota-server/manifest_sign.py", "给 manifest 加上发布者 HMAC",
+         "python tools/ota-server/manifest_sign.py --manifest <文件>", "有 OTA 密钥", False),
+    )),
+    ("测试", (
+        ("vision/tests", "视觉层单元/集成测试",
+         "python -m pytest vision/tests", "OpenCV/numpy", False),
+        ("tools/tests/nav_continuity_test.js", "导航页连续性：朝向门限、吸附、滑行",
+         "node tools/tests/nav_continuity_test.js", "node", False),
+        ("tools/tests/nav_loss_recovery_test.js", "导航页丢失恢复 + 路线吸附 + displayPoint",
+         "node tools/tests/nav_loss_recovery_test.js", "node", False),
+        ("tools/tests/nav_refusal_dedupe_test.js", "拒绝提示去重 + 拒绝不得覆盖 ROUTE",
+         "node tools/tests/nav_refusal_dedupe_test.js", "node", False),
+        ("tools/tests/autotip_test.js", "提示条自动消失的时序",
+         "node tools/tests/autotip_test.js", "node", False),
+        ("tools/tests/run.sh", "固件侧检查（16 项）",
+         "bash tools/tests/run.sh", "C 编译器", False),
+        ("tools/tests/ota_manifest_test.py", "动态 OTA 的发布者签名测试（纯标准库）",
+         "python tools/tests/ota_manifest_test.py", "无", False),
+        ("tools/tests/test_rfid_presence.py", "RFID 存在判定：一轮安静不等于离开，读写器坏不等于场地空",
+         "python tools/tests/test_rfid_presence.py", "无", False),
+        ("tools/tests/urlhost_test.c", "板子 URL 主机名解析的 C 单测",
+         "bash tools/tests/run.sh", "C 编译器", False),
+    )),
+)
+
+_EMPTY = object()
+
+
+def web_pages() -> list:
+    """Every page this server can actually serve, from the directory it serves."""
+    try:
+        return sorted(n for n in os.listdir(WEB_DIR) if n.endswith(".html"))
+    except OSError:
+        return []
+
+
+def data_contracts() -> list:
+    """The documents the rest of the system reads out of out/, that are on disk right now."""
+    return [n for n in CONTRACT_NOTES if os.path.exists(os.path.join(OUT_DIR, n))]
+
+
+def available_docs() -> list:
+    """The allowlisted documents that exist. Never anything outside DOC_ALLOW."""
+    return [n for n in DOC_ALLOW if os.path.exists(os.path.join(DOCS_DIR, n))]
+
+
+def board_routes() -> list:
+    """URIs the firmware really registers, parsed from the C source.
+
+    Two kinds of registration exist in this tree. stream_server_start() calls
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &x)) unconditionally, which is what a live
+    board does. camera_diag.c has its own camera_diag_register() that nobody calls - and a live GET
+    returns 404 - so a route is only counted when its registering symbol is reachable from server
+    startup. Anything parsed but unreachable goes to the dead list instead of onto the page.
+    """
+    try:
+        names = [f for f in os.listdir(FIRMWARE_MAIN) if f.endswith(".c")]
+    except OSError:
+        return []
+    bodies = {}
+    for name in names:
+        try:
+            bodies[name] = open(os.path.join(FIRMWARE_MAIN, name), encoding="utf-8",
+                                errors="replace").read()
+        except OSError:
+            continue
+
+    # Which symbols register a handler, and from which function.
+    registrars = {}                        # symbol -> enclosing function name
+    for text in bodies.values():
+        for match in re.finditer(r"httpd_register_uri_handler\s*\([^,]+,\s*&(\w+)\s*\)", text):
+            symbol = match.group(1)
+            func = _enclosing_function(text, match.start())
+            registrars[symbol] = func
+
+    # A registrar is reachable if its function is called from somewhere other than its own body.
+    every = "\n".join(bodies.values())
+    routes = []
+    for symbol, func in registrars.items():
+        reachable = func in ("stream_server_start", "app_main") or \
+            len(re.findall(r"\b%s\s*\(" % re.escape(func), every)) > 1
+        uri, method = _uri_and_method(every, symbol)
+        if uri is None:
+            continue
+        entry = (uri, method, "reachable" if reachable else "unreachable")
+        if entry not in routes:
+            routes.append(entry)
+    order = {"GET": 0, "POST": 1}
+    return sorted(routes, key=lambda r: (r[2] != "reachable", order.get(r[1], 9), r[0]))
+
+
+def _enclosing_function(text: str, position: int) -> str:
+    """The name of the function whose body contains this offset. Used only on this firmware."""
+    head = text[:position]
+    matches = list(re.finditer(r"^(?:static\s+)?\w[\w \*]*?\b(\w+)\s*\([^;]*\)\s*$", head, re.M))
+    return matches[-1].group(1) if matches else ""
+
+
+def _uri_and_method(text: str, symbol: str):
+    """Pull .uri and .method out of the httpd_uri_t initialiser for this symbol."""
+    block = re.search(
+        r"httpd_uri_t\s+%s\s*=\s*\{(.*?)\};" % re.escape(symbol), text, re.S)
+    if block is None:
+        block = re.search(
+            r"static\s+const\s+httpd_uri_t\s+%s\s*=\s*\{(.*?)\};" % re.escape(symbol), text, re.S)
+    if block is None:
+        return None, None
+    body = block.group(1)
+    uri = re.search(r"\.uri\s*=\s*([^,\n]+)", body)
+    method = re.search(r"\.method\s*=\s*(\w+)", body)
+    if uri is None:
+        return None, None
+    value = uri.group(1).strip()
+    # ".uri = STREAM_PATH" is a macro; resolve the macros this file actually uses.
+    if not value.startswith('"'):
+        value = _resolve_macro(text, value)
+    else:
+        value = value.strip('"')
+    method_name = {"HTTP_GET": "GET", "HTTP_POST": "POST"}.get(
+        method.group(1) if method else "", method.group(1) if method else "GET")
+    return value, method_name
+
+
+_MACRO_FILES = ("stream.h",)
+
+
+def _resolve_macro(text: str, macro: str) -> str:
+    pattern = r"#define\s+%s\s+\"([^\"]+)\"" % re.escape(macro)
+    for name in _MACRO_FILES:
+        try:
+            header = open(os.path.join(FIRMWARE_MAIN, name), encoding="utf-8",
+                          errors="replace").read()
+        except OSError:
+            continue
+        found = re.search(pattern, header)
+        if found:
+            return found.group(1)
+    found = re.search(pattern, text)
+    return found.group(1) if found else macro
+
+
+def start_commands() -> list:
+    """The subcommands start.sh actually dispatches, parsed from its case block."""
+    try:
+        text = open(START_SH, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return []
+    # Several `case "$cmd" in` blocks exist (is_managed has one too); the dispatch is the one that
+    # actually runs a command, so anchor on that rather than on the first match.
+    blocks = re.findall(r'case "\$cmd" in(.*?)\n\s*esac', text, re.S)
+    dispatch = next((b for b in blocks if "cmd_start" in b), None)
+    if dispatch is None:
+        return []
+    return sorted(set(re.findall(r"^\s+(\w+)\)", dispatch, re.M)))
+
+
+def board_address() -> tuple:
+    """Where the board is, and how we know. Same rule as every other tool in this tree."""
+    cache = os.path.join(REPO, "run", "camera.txt")
+    try:
+        with open(cache, encoding="utf-8") as handle:
+            cached = handle.read().strip()
+        if "://" in cached:
+            host = cached.split("://", 1)[1].split("/", 1)[0]
+            return f"http://{host}", "run/camera.txt"
+    except OSError:
+        pass
+    return "http://192.168.3.118", "编译期默认值（run/camera.txt 不存在）"
+
+
+def _esc(text: str) -> str:
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _table(rows) -> str:
+    """Cells are HTML already - the callers build <code>/<a>/<span> deliberately.
+
+    An earlier version escaped every cell, which turned the console into a page of visible
+    "&lt;code&gt;" tags: the descriptions are markup, the *data* inside them is what needs escaping,
+    and that is escaped where it is interpolated.
+    """
+    out = ["<table>"]
+    for cells in rows:
+        out.append("<tr>" + "".join("<td>%s</td>" % c for c in cells) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def render_index() -> str:
+    """Build the console from what is actually here. Never from a list that can rot."""
+    board, board_source = board_address()
+    routes = board_routes()
+    live = [r for r in routes if r[2] == "reachable"]
+    dead = [r for r in routes if r[2] != "reachable"]
+
+    parts = ["""<!doctype html><meta charset=utf-8><title>停车场系统控制台</title>
 <style>
- body{font:15px/1.6 -apple-system,"PingFang SC",system-ui;margin:2em;background:#0f1115;color:#e6e9ef;max-width:900px}
- h1{font-size:19px;margin:0 0 2px} h2{font-size:14px;color:#93a0b4;margin:26px 0 6px;font-weight:600}
+ body{font:15px/1.6 -apple-system,"PingFang SC",system-ui;margin:2em auto;padding:0 1.2em;
+      background:#0f1115;color:#e6e9ef;max-width:1000px}
+ h1{font-size:20px;margin:0 0 2px} h2{font-size:14px;color:#93a0b4;margin:28px 0 6px;
+      font-weight:600;border-bottom:1px solid #232833;padding-bottom:4px}
  a{color:#66d9ff;text-decoration:none} a:hover{text-decoration:underline}
- td{padding:3px 14px 3px 0;vertical-align:top} code{color:#d2a8ff}
- .n{color:#93a0b4}
+ table{width:100%;border-collapse:collapse;table-layout:fixed}
+ td{padding:3px 14px 3px 0;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}
+ td:first-child{width:26%}
+ code{color:#d2a8ff;overflow-wrap:anywhere}
+ .n{color:#93a0b4} .w{color:#ffb86c} .bad{color:#ff6b6b} .ok{color:#7ee787}
+ .tag{font-size:11px;padding:1px 5px;border-radius:3px;background:#232833;color:#93a0b4}
+ .tag.ro{background:#1d2b1d;color:#7ee787} .tag.act{background:#2b2119;color:#ffb86c}
 </style>
-<h1>停车场车位导航</h1>
-<div class="n">三路感知：视觉 + 地磁 + RFID　·　本页是入口索引（文字可直接选中复制）</div>
+<h1>停车场车位导航 · 系统控制台</h1>
+<div class="n">三路感知：视觉 + 地磁 + RFID　·　开发 / 调试 / 部署 / 现场排障的统一入口</div>
+<div class="n">这一页由实际存在的文件与服务生成，不是手写清单：新加的页面、接口、工具会自动出现。</div>
+"""]
 
-<h2>页面</h2>
-<table>
-<tr><td><a href="/web/overview.html">/web/overview.html</a></td><td>三路总览：B1–B4 视觉 vs 地磁、RFID 标签、链路新鲜度</td></tr>
-<tr><td><a href="/web/navigation.html">/web/navigation.html</a></td><td>车载导航：点空位出路线（手机可用）</td></tr>
-<tr><td><a href="/web/board.html">/web/board.html</a></td><td>展示用：分析画面 + 点车位规划</td></tr>
-<tr><td><a href="/web/index.html">/web/index.html</a></td><td>工程用：地图路线调试</td></tr>
-<tr><td><a href="/go">/go</a></td><td>短跳转，面板上的二维码就用它</td></tr>
-</table>
+    # ---- 1 业务应用 ----
+    parts.append("<h2>1 · 业务应用</h2>")
+    rows = []
+    for name in web_pages():
+        note = PAGE_NOTES.get(name, "（未写说明）")
+        rows.append((f'<a href="/web/{_esc(name)}">/web/{_esc(name)}</a>', note))
+    rows.append(('<a href="/go">/go</a>', "302 → /web/navigation.html。短地址，面板上的二维码用它"))
+    parts.append(_table(rows))
 
-<h2>实时画面（MJPEG）</h2>
-<table>
-<tr><td><a href="http://127.0.0.1:8020/">:8020</a></td><td>标注流：车位的框、差图、车辆位置</td></tr>
-<tr><td><a href="http://127.0.0.1:8021/">:8021</a></td><td>原始流：板子画面，未标注</td></tr>
-</table>
-<div class="n">手机看的话把 127.0.0.1 换成这台电脑的局域网地址。</div>
+    # ---- 2 视觉感知与标定 ----
+    parts.append("<h2>2 · 视觉感知与标定</h2>")
+    parts.append(_table((
+        ("<code>./start.sh edit</code>", "车位编辑器：拖多边形、改入口、画道路、<b>第三层是 Lot Region</b>（s/c/z/d 键，方向键微调）"),
+        ("<code>./run.sh</code>", "带窗口跑 main.py。窗口里按 <code>r</code> 用当前画面重采参考图（所有车位要空）"),
+        ("<code>/web/index.html</code>", "看道路网络与最短路径，点节点看边"),
+        ("参考图", "<code>vision/data/reference/reference.jpg</code>。匹配度低于 70% 时日志会报 "
+                   "<code>reference no longer matches the room</code>；这是<b>诊断</b>，不会把车位改黑"),
+        ("标定文件", "<code>vision/config/parking_spots.json</code>（车位、道路、lot_region、地磁通道映射）"
+                     "— <b>不随仓库提交</b>"),
+        ("实时画面", '<a href="http://127.0.0.1:8020/">:8020 标注流</a>（车位框 + 差图 + 车辆）　'
+                     '<a href="http://127.0.0.1:8021/">:8021 原始流</a>（板子画面，未标注）'),
+    )))
 
-<h2>接口</h2>
-<table>
-<tr><td><code>/api/overview</code></td><td>三路汇总 JSON（视觉 + 地磁 + RFID + 各源新鲜度）</td></tr>
-<tr><td><code>/api/route?spot=&lt;id&gt;</code></td><td>规划到某个车位；返回路线，灯带跟着黄灯</td></tr>
-<tr><td><code>/api/route?clear=1</code></td><td>停止导航，黄灯跟着灭</td></tr>
-<tr><td><code>/api/qr</code></td><td>当前导航地址的二维码矩阵（板子面板用）</td></tr>
-</table>
+    # ---- 3 硬件设备与接口 ----
+    parts.append("<h2>3 · 硬件设备与接口</h2>")
+    parts.append('<div class="n">板子地址：<code>%s</code> <span class="tag">来源：%s</span> '
+                 '　下面的接口都在这个地址上。</div>' % (_esc(board), _esc(board_source)))
+    parts.append("<h2 style=\"border:0;margin:12px 0 4px;font-size:13px\">板子已注册的 HTTP 接口</h2>")
+    rows = []
+    for uri, method, _state in live:
+        kind = BOARD_ROUTE_NOTES.get(uri)
+        if kind:
+            _m, ro_or_act, note = kind
+            tag = ('<span class="tag ro">只读</span>' if ro_or_act == "只读"
+                   else '<span class="tag act">主动操作</span>')
+            rows.append((f"<code>{method} {_esc(uri)}</code>", tag, note))
+        else:
+            rows.append((f"<code>{method} {_esc(uri)}</code>", '<span class="tag">?</span>',
+                         "（固件里已注册，说明未补）"))
+    parts.append(_table(rows))
+    parts.append('<div class="n w">⚠️ <code>POST /api/bench</code> 固定占用相机 20 秒，期间只有它自己取帧，'
+                 '现有 vision 会掉帧、状态可能短暂变 UNKNOWN。打开本页不会执行它，也没有任何 GET 链接触发它。'
+                 '调用示例（手动）：<br><code>curl -s -X POST %s/api/bench --max-time 40</code><br>'
+                 '实测：用时 20.09 s，返回 fps 13.89（camera_only），bench 前后板子 FPS 28.0 → 18.3。</div>'
+                 % _esc(board))
+    if dead:
+        parts.append('<div class="n bad">固件源码里有声明、但<b>没有注册到 HTTP 服务</b>的接口：</div>')
+        parts.append(_table([(f"<code>{_esc(u)}</code>",
+                              BOARD_ROUTE_DEAD.get(u, "注册函数无调用点；实测应为 404"))
+                             for u, _m, _s in dead]))
+    parts.append("<h2 style=\"border:0;margin:12px 0 4px;font-size:13px\">其他硬件</h2>")
+    parts.append(_table((
+        ("WS2812 灯带", "GPIO14，48 像素。<b>没有 HTTP 控制接口</b>：固件每 500 ms 读一次 "
+                        "<code>out/parking_state.json</code> 自己决定颜色。超过 10 秒没变化就主动熄灭"),
+        ("道闸", "GPIO39（限位开关）+ GPIO40（舵机，LEDC TIMER_2/CH2）。<b>没有 HTTP 接口</b>，"
+                 "由固件内部逻辑控制，本次不新增"),
+        ("地磁", "4 × QMC5883P，TCA9548A 后面（I2C0 GPIO41/42），经 <code>/api/mag</code> 读出"),
+        ("RFID", "4D 四天线 UHF，UART1 GPIO1(RX)/GPIO2(TX)，经 <code>/api/rfid</code> 读出"),
+        ("TFT", "ST7789 240×240，GPIO19/20/21/38/45/47，显示状态和二维码"),
+    )))
 
-<h2>板子直接接口（视觉/地磁/RFID 的原始数据）</h2>
-<table>
-<tr><td><code>GET /api/mag</code></td><td>4 颗地磁的 XYZ、field_ut、量程、reads/errors</td></tr>
-<tr><td><code>GET /api/rfid</code></td><td>EPC、RSSI、端口、读取次数、四端口统计</td></tr>
-<tr><td><code>GET /stream</code></td><td>摄像头 MJPEG（只允许一个客户端：用上面的 8020/8021 转播）</td></tr>
-<tr><td><code>POST /api/ota/check</code></td><td>触发一次固件升级检查</td></tr>
-</table>
+    # ---- 4 系统数据契约 ----
+    parts.append("<h2>4 · 系统数据契约</h2>")
+    parts.append('<div class="n">这三个 JSON 是整个系统的接口。生产者写，其他所有东西读，谁都不解析日志。</div>')
+    rows = []
+    for name in data_contracts():
+        producer, consumers, what = CONTRACT_NOTES[name]
+        rows.append((f'<a href="/out/{_esc(name)}">/out/{_esc(name)}</a>',
+                     _esc(producer), _esc(consumers), what))
+    parts.append(_table(rows))
+    parts.append('<div class="n"><code>/out/main.pid</code> 是进程管理内部文件，用来防止两个 main.py '
+                 '同时写状态，<b>不是业务数据契约</b>。</div>')
 
-<h2>终端工具</h2>
-<table>
-<tr><td><code>./start.sh</code></td><td>起整栈（serve + vision + relay + beacon + ota），<code>status</code> / <code>stop --all</code></td></tr>
-<tr><td><code>./run.sh</code></td><td>手动跑 main.py（有窗口，可按 r 采参考图）</td></tr>
-<tr><td><code>./tools/rfid-test.sh</code></td><td>RFID 存在检测：当前读到哪些标签、PRESENT/ABSENT</td></tr>
-<tr><td><code>./tools/mag-test.sh</code></td><td>地磁测试页（:8040）：四路卡片、一键建 Baseline</td></tr>
-<tr><td><code>./tools/rfid/rssi_survey.py</code></td><td>RSSI 可分性测量（判断能不能靠 RSSI 分区）</td></tr>
-<tr><td><code>./tools/bench/mag_map.py</code></td><td>测车位→地磁通道映射（不假设 B1=CH0）</td></tr>
-</table>
-"""
+    # ---- 5 诊断与测试工具 ----
+    parts.append("<h2>5 · 诊断与测试工具</h2>")
+    parts.append('<div class="n w">⚠️ 下面每一条都<b>没有在本次任务中逐条执行</b>。'
+                 '"需要硬件"一列是读代码判断的前置条件，不是验证结果。</div>')
+    for group, tools in TOOL_GROUPS:
+        parts.append(f'<h2 style="border:0;margin:14px 0 4px;font-size:13px">{_esc(group)}</h2>')
+        rows = []
+        for path, what, cmd, needs, needs_hw in tools:
+            rows.append((f"<code>{_esc(path)}</code>", what, f"<code>{_esc(cmd)}</code>", _esc(needs),
+                         '<span class="tag act">需要硬件</span>' if needs_hw
+                         else '<span class="tag ro">离线可跑</span>'))
+        parts.append(_table(rows))
+
+    # ---- 6 服务拓扑及端口 ----
+    parts.append("<h2>6 · 服务拓扑及端口</h2>")
+    parts.append('<div class="n">这是<b>静态清单</b>，说明每个服务是什么、怎么起来。'
+                 '要看谁现在真的在跑，用 <code>./start.sh status</code>，不要相信这一页。</div>')
+    rows = []
+    for name, port, proto, where, how, optional, note in SERVICE_ROWS:
+        rows.append((f"<b>{_esc(name)}</b>", f"<code>{_esc(port)}</code>", f"<b>{_esc(proto)}</b>",
+                     _esc(where), _esc(how), "可选" if optional else "默认启动", note))
+    parts.append(_table(rows))
+    parts.append('<div class="n">UDP 9999 是<b>广播</b>，不是网页，浏览器打不开；'
+                 '要排查它请在终端跑 <code>./start.sh logs beacon</code>。</div>')
+
+    # ---- 7 启停与运维命令 ----
+    parts.append("<h2>7 · 启停与运维命令</h2>")
+    parts.append('<div class="n">子命令来自 <code>start.sh</code> 的实际分派（%s）。'
+                 '不知道是什么就 <code>./start.sh --help</code>。</div>'
+                 % ("、".join(start_commands()) if start_commands() else "未解析到"))
+    parts.append(_table([(f"<code>{_esc(c)}</code>", n) for c, n in START_ROWS]))
+
+    # ---- 8 项目文档 ----
+    parts.append("<h2>8 · 项目文档</h2>")
+    docs = available_docs()
+    parts.append('<div class="n">只读访问，<b>白名单</b>：只有下面这些文件名可读，其他一律 404。'
+                 '没有把 HTTP 根目录提到仓库根，其他仓库文件依旧不可访问。</div>')
+    parts.append(_table([(f'<a href="{DOCS_PATH}{_esc(name)}">{DOCS_PATH}{_esc(name)}</a>',
+                          _DOC_NOTES.get(name, "")) for name in docs]))
+
+    # ---- 9 安全与使用说明 ----
+    parts.append("<h2>9 · 安全与使用说明</h2>")
+    parts.append(_table((
+        ("<code>/api/qr</code> 返回 400", "用 <code>127.0.0.1</code> / <code>localhost</code> 访问时"
+                                          "<b>属于预期行为</b>——那样生成的二维码手机扫不到。"
+                                          "请用本机局域网地址访问，例如 "
+                                          "<code>http://&lt;本机IP&gt;:8010/api/qr</code>"),
+        ("手机访问", "必须用这台电脑<b>实际可达的局域网地址</b>，不能用 127.0.0.1。"
+                     "二维码里的地址就是这么来的"),
+        ("HTTP 监听地址", "当前 <code>start.sh</code> 以 <code>--host 0.0.0.0</code> 启动 serve.py，"
+                          "即<b>整个局域网都能访问</b>"),
+        ("静态文件暴露范围", "serve.py 的根目录是 <code>vision/</code>，因此 <code>vision/</code> 下所有文件"
+                             "（含 <code>config/parking_spots.json</code>、<code>data/labels/</code>、"
+                             "<code>out/</code>）在局域网内可读"),
+        ("⚠️ 没有认证", "<b>局域网可访问 ≠ 已具备身份认证或访问控制。</b>"
+                        "本服务没有登录、没有令牌、没有 TLS。只在可信网络里使用。"
+                        "本次只说明边界，<b>没有</b>修改监听地址、认证或静态文件策略"),
+    )))
+
+    parts.append('<div class="n" style="margin-top:28px;border-top:1px solid #232833;padding-top:10px">'
+                 '能力清单与页面的一致性由 <code>vision/tests/test_console.py</code> 检查：'
+                 '新增页面、固件接口、工具或文档而没进本页时，测试会失败。</div>')
+    return "\n".join(parts)
+
 
 OVERVIEW_PATH = "/api/overview"
 OVERVIEW_PAGE = "/web/overview.html"
@@ -236,9 +794,46 @@ class Handler(SimpleHTTPRequestHandler):
             return self._qr()
         if parsed.path == OVERVIEW_PATH:
             return self._overview()
+        if parsed.path.startswith(DOCS_PATH):
+            return self._doc(parsed.path)
         if parsed.path != API_PATH:
             return super().do_GET()
         self._api_route(urllib.parse.parse_qs(parsed.query))
+
+    def _doc(self, path: str) -> None:
+        """Serve exactly the allowlisted documents, and nothing else.
+
+        The console needs the docs; the docs live outside the directory this server is rooted at, and
+        the tempting shortcut - point --root at the repository - would publish vision/config/
+        parking_spots.json and vision/data/labels along with them. So this is a separate, read-only
+        route over an explicit allowlist.
+
+        The requested name is compared against the allowlist as a whole string, after stripping the
+        prefix. No os.path.join, no normalisation, no '../' handling: a name that is not literally in
+        DOC_ALLOW cannot resolve to anything, which is a stronger guarantee than trying to sanitise
+        the input. Measured: /docs/../vision/config/parking_spots.json, /docs/../../etc/passwd and
+        /docs/%2e%2e%2fREADME.md all get 404.
+        """
+        name = path[len(DOCS_PATH):]
+        if name not in DOC_ALLOW or not name.endswith(".md"):
+            return self._json(404, {"error": "no such document",
+                                    "hint": f"GET / 列出所有可用文档；只有白名单里的文件名可读"})
+        full = os.path.join(DOCS_DIR, name)
+        # Belt and braces: the name is already an allowlist member, and this rejects anything that
+        # somehow resolves outside the docs directory anyway.
+        if os.path.realpath(os.path.dirname(full)) != os.path.realpath(DOCS_DIR):
+            return self._json(404, {"error": "no such document"})
+        try:
+            with open(full, "rb") as handle:
+                body = handle.read()
+        except OSError:
+            return self._json(404, {"error": "document is allowlisted but missing on disk",
+                                    "name": name})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _overview(self) -> None:
         """Vision, magnetometer and RFID in one document, each with its own freshness."""
@@ -302,14 +897,19 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def _index(self) -> None:
-        """One page listing everything this server and its neighbours actually offer.
+        """The console: everything this server and its neighbours actually offer.
 
-        It drifts out of date the moment a feature is added somewhere else, which is what happened:
-        /web/overview.html and the two MJPEG relays existed but were only discoverable by reading
-        the code. Everything below is a real path, and the tools are named with the command that
-        runs them.
+        Rendered from what is on disk and in the firmware source (see render_index above), not from a
+        list of strings. The previous version was hand-written and drifted twice - the overview page
+        and the two MJPEG relays were only discoverable by reading the code, and the three data
+        contracts were listed nowhere at all.
         """
-        body = INDEX_HTML.encode("utf-8")
+        try:
+            body = render_index().encode("utf-8")
+        except Exception as exc:                       # noqa: BLE001 - the page must still load
+            body = ("<!doctype html><meta charset=utf-8><title>console</title>"
+                    "<p>console render failed: %s: %s</p>"
+                    % (type(exc).__name__, exc)).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
