@@ -16,7 +16,9 @@
 static void base(diag_snapshot_t *s)
 {
     memset(s, 0, sizeof(*s));
-    s->firmware = "0.2.89";
+    s->device_id = "esp32-3c71bfa1b2c3";
+    s->discovery_proto = 2;
+    s->firmware = "0.3.0";
     s->ip = "192.168.3.118";
     s->wifi_state = "connected";
     s->wifi_configured = 1;
@@ -27,6 +29,9 @@ static void base(diag_snapshot_t *s)
     s->server_from_beacon = 1;
     s->beacon_count = 412;
     s->beacon_last_age_ms = 900;
+    s->beacon_replies = 402;
+    s->beacon_last_reply_age_ms = 900;
+    s->beacon_replies_suppressed = 10;
     s->beacon_last_changed_age_ms = 55000;
     strcpy(s->beacon_last_from, "192.168.3.102");
 

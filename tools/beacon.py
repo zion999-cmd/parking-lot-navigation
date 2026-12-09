@@ -1,111 +1,376 @@
 #!/usr/bin/env python3
-"""Broadcast this machine so the camera node can find it without an address in the firmware.
+"""Announce this PC to the camera node, and hear the node answer.
 
-    python3 tools/beacon.py              # every 2 s, UDP 9999
-    python3 tools/beacon.py --every 5    # slower
-    python3 tools/beacon.py --to 192.168.3.255   # add a directed broadcast
+The broadcast half has been here since P0006: every couple of seconds, UDP to the broadcast
+addresses, payload `PARKINGLOT/1 {json}`. The device reads the *source address* of that
+packet as "where the PC is", which is the one piece of information it needs and the one thing
+a configured address cannot keep up to date.
 
-Why a plain UDP broadcast rather than mDNS or a config file: the sandbox changes
-Wi-Fi, the PC's address changes with it, and this has to keep working at the venue
-with nothing to configure. A broadcast needs no component in the firmware, no
-service registration, and no router settings, and the device learns the address
-from the packet's source - the one address that is demonstrably able to reach it.
+What P0016 added, and why each part is here rather than somewhere else:
 
-What the device does with it is in firmware/esp32-s3-cam/main/discovery.c; it
-replaces the *host* in its configured URLs and leaves ports and paths alone.
+  * **The PC's address is recomputed every round.** It used to be computed once before the
+    loop, so a laptop that changed networks kept announcing the address it used to have.
+    The packet's source address was still correct - the kernel picks it - so the failure was
+    invisible from the device's side while the payload and the broadcast targets were wrong.
 
-The JSON in the packet is for humans reading the device's log. The device decides
-by the source address, deliberately: a field claiming to be the host would be a
-second source of truth for the same fact, and the arriving address is the one that
-has been proved to work.
+  * **Broadcast targets are recomputed from the current interface**, not typed as `/24`.
+    A directed broadcast is derived from the interface's own netmask; the old code assumed
+    the last octet was the host part. The board's unicast address is a candidate too,
+    because a phone hotspot can filter broadcast while allowing unicast.
 
-Run it next to the vision server and leave it running. If it is not running,
-nothing breaks - the device falls back to the addresses compiled into it, which is
-exactly how it behaved before this existed.
+  * **Replies are received.** The device answers each beacon with a unicast packet carrying
+    its `device_id`. That is what turns "an address answered" into "this board is at that
+    address": without it the PC can only learn an address, never an identity, and several
+    consumers spent P0016's audit caching the address forever.
+
+  * **This process owns `run/devices.json`.** It is the only component that receives
+    replies, so it is the only writer. serve.py, main.py and the tools read it through
+    `device_registry.Resolver`.
+
+The protocol is deliberately small and deliberately not secure:
+
+    PC  -> *:9999        "PARKINGLOT/1 {...}"                    (a request)
+    dev -> pc:9999       "PARKINGLOT/1 REPLY {device_id,...}"    (an answer)
+
+A reply is never treated as a request, so two devices cannot answer each other into a loop.
+The `device_id` is the board's Wi-Fi MAC: an identity, not an authentication. Anyone on this
+LAN can forge one, and nothing here pretends otherwise - see docs/p0016-*.md on the trust
+boundary.
+
+Usage:
+    python3 tools/beacon.py                 # announce, and listen for replies
+    python3 tools/beacon.py --quiet         # only log changes
+    python3 tools/beacon.py --no-listen     # broadcast only (old behaviour, e.g. for tests)
 """
+
+from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import socket
+import struct
 import sys
 import time
 
 MAGIC = "PARKINGLOT/1"
+REPLY_TAG = " REPLY"
 
-VISION_PORT = 8010
-OTA_PORT = 8000
+VISION_PORT_DEFAULT = 8010
+OTA_PORT_DEFAULT = 8000
+
+# The board answers each beacon, but a flood of beacons must not become a flood of work on
+# either side. The PC listens at most this often per device.
+DEVICE_REFRESH_S = 1.0
+MAX_PACKET = 512
 
 
-def local_address() -> str:
-    """This machine's address on the interface that would carry the traffic.
+def repo_root() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.dirname(here)
 
-    A UDP socket connect() sends nothing; it only asks the routing table which
-    source address would be used, which is the one the device can reach.
+
+def _import_registry():
+    """The registry lives in vision/src, which is not on sys.path for a plain script."""
+    src = os.path.join(repo_root(), "vision", "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import device_registry                                          # noqa: PLC0415
+    return device_registry
+
+
+# ---------------------------------------------------------------------------
+# this machine's addresses
+# ---------------------------------------------------------------------------
+
+def interface_ipv4(interface: str = "en0") -> str:
+    """The address of the interface that would carry the traffic.
+
+    `ipconfig getifaddr` first: it names the primary interface explicitly, and the routing
+    table can answer with a stale route - measured during P0006, when it returned
+    192.168.3.72 on a machine that had long since moved to a 172.20.10.x hotspot.
     """
-    # The primary interface first. Asking the routing table for an unroutable TEST-NET address
-    # returned 192.168.3.72 on a machine that had long since moved to a 172.20.10.x hotspot: the
-    # stale route won, so the beacon announced an address the board on the new network cannot reach,
-    # and the QR kept timing out against a host that was never going to answer.
+    import subprocess
     try:
-        import subprocess
-        primary = subprocess.run(["ipconfig", "getifaddr", "en0"], capture_output=True, text=True,
-                                 timeout=3).stdout.strip()
-        if primary.count(".") == 3:
-            return primary
-    except Exception:                                    # noqa: BLE001 - not macOS, or no en0
+        out = subprocess.run(["ipconfig", "getifaddr", interface], capture_output=True,
+                             text=True, timeout=3).stdout.strip()
+        if out.count(".") == 3:
+            return out
+    except (OSError, subprocess.SubprocessError):
         pass
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(("192.0.2.1", 9))         # TEST-NET-1, reserved and unroutable
-        return s.getsockname()[0]
+        sock.connect(("192.0.2.1", 9))          # TEST-NET-1, reserved and unroutable
+        return sock.getsockname()[0]
     except OSError:
-        return "0.0.0.0"
+        return ""
     finally:
-        s.close()
+        sock.close()
+
+
+def interface_netmask(interface: str = "en0") -> str:
+    import subprocess
+    try:
+        out = subprocess.run(["ipconfig", "getifaddr", interface], capture_output=True,
+                             text=True, timeout=3).stdout.strip()
+        if out:
+            mask = subprocess.run(["ipconfig", "getoption", interface, "subnet_mask"],
+                                  capture_output=True, text=True, timeout=3).stdout.strip()
+            if mask.count(".") == 3:
+                return mask
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def ip_to_int(text: str) -> int:
+    parts = text.split(".")
+    if len(parts) != 4:
+        raise ValueError(f"not an IPv4 address: {text!r}")
+    value = 0
+    for part in parts:
+        octet = int(part)
+        if not 0 <= octet <= 255:
+            raise ValueError(f"not an IPv4 address: {text!r}")
+        value = (value << 8) | octet
+    return value
+
+
+def int_to_ip(value: int) -> str:
+    return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def broadcast_for(ip: str, netmask: str) -> str:
+    """The directed broadcast of the subnet `ip` is in.
+
+    Derived from the netmask rather than assumed. The old code appended `.255`, which is only
+    right for a /24; on a hotspot handing out /28 the broadcast went nowhere and the beacon
+    looked healthy while the device heard nothing.
+    """
+    try:
+        ip_int = ip_to_int(ip)
+        mask_int = ip_to_int(netmask) if netmask else 0xFFFFFF00
+    except ValueError:
+        return ""
+    if mask_int == 0 or mask_int == 0xFFFFFFFF:
+        return ""
+    return int_to_ip((ip_int & mask_int) | (~mask_int & 0xFFFFFFFF))
+
+
+# ---------------------------------------------------------------------------
+# the beacon itself
+# ---------------------------------------------------------------------------
+
+REPLY_RE = re.compile(r"^PARKINGLOT/1" + re.escape(REPLY_TAG) + r"\s*(\{.*\})\s*$", re.S)
+
+
+def parse_reply(data: bytes) -> dict | None:
+    """Parse a device reply. Returns None for anything that is not one.
+
+    Strict on purpose: the only packets on this port from a device are replies, and a
+    malformed one must not be able to inject a device_id.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    match = REPLY_RE.match(text)
+    if not match:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,63}", device_id):
+        return None
+    proto = payload.get("proto")
+    if not isinstance(proto, int) or proto < 1:
+        return None
+    return {
+        "device_id": device_id,
+        "proto": proto,
+        "type": payload.get("type") if isinstance(payload.get("type"), str) else "camera",
+        "firmware": payload.get("firmware") if isinstance(payload.get("firmware"), str) else "",
+        "ip": payload.get("ip") if isinstance(payload.get("ip"), str) else "",
+    }
+
+
+class Beacon:
+    """Sends beacons and records whatever answers.
+
+    Kept as a class so the tests can drive one round at a time without sleeping.
+    """
+
+    def __init__(self, port: int = 9999, every: float = 2.0, extra_targets=(),
+                 registry=None, listen: bool = True, log=print):
+        self.port = port
+        self.every = max(every, 0.2)
+        self.extra_targets = [t for t in extra_targets if t]
+        self.log = log
+        self.listen = listen
+        self.rounds = 0
+        self.sent = 0
+        self.send_errors = 0
+        self.replies = 0
+        self.rejected = 0
+        self.last_host = ""
+        self.last_targets = []
+        self._devices = {}                     # device_id -> last record, for change logging
+        self._last_reply_at = 0.0
+
+        reg = _import_registry()
+        self.registry_module = reg
+        self.writer = registry or reg.Writer()
+
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if listen:
+            try:
+                self._sock.bind(("", port))
+            except OSError as exc:
+                self.log(f"  could not bind UDP {port} for replies: {exc}")
+                self.listen = False
+        self._sock.settimeout(0)
+
+    # -- one round --------------------------------------------------------
+
+    def current_targets(self) -> list:
+        """Broadcast targets for the network we are on *now*."""
+        ip = interface_ipv4()
+        mask = interface_netmask()
+        targets = ["255.255.255.255"]
+        directed = broadcast_for(ip, mask) if ip else ""
+        if directed:
+            targets.append(directed)
+        targets.extend(self.extra_targets)
+        # De-duplicate, keep order.
+        seen = set()
+        unique = []
+        for target in targets:
+            if target and target not in seen:
+                seen.add(target)
+                unique.append(target)
+        return unique
+
+    def payload(self) -> bytes:
+        host = interface_ipv4()
+        self.last_host = host
+        return (MAGIC + " " + json.dumps({
+            "host": host,                    # for a human reading the log; the source decides
+            "vision_port": VISION_PORT_DEFAULT,
+            "ota_port": OTA_PORT_DEFAULT,
+            "proto": 2,
+        }, separators=(",", ":"))).encode("utf-8")
+
+    def send_round(self) -> int:
+        data = self.payload()
+        self.last_targets = self.current_targets()
+        sent = 0
+        for target in self.last_targets:
+            try:
+                self._sock.sendto(data, (target, self.port))
+                sent += 1
+                self.sent += 1
+            except OSError:
+                self.send_errors += 1
+        self.rounds += 1
+        return sent
+
+    # -- replies ----------------------------------------------------------
+
+    def receive(self, budget: int = 16) -> list:
+        """Drain pending replies. At most `budget` packets, so a flood cannot spin here."""
+        if not self.listen:
+            return []
+        recorded = []
+        for _ in range(budget):
+            try:
+                data, addr = self._sock.recvfrom(MAX_PACKET)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
+            host = addr[0]
+            reply = parse_reply(data)
+            if reply is None:
+                self.rejected += 1
+                continue
+            self.replies += 1
+            self._last_reply_at = time.time()
+            record = self.writer.note_device(
+                reply["device_id"], host, "beacon-reply",
+                device_type=reply["type"], firmware=reply["firmware"],
+                proto=reply["proto"], verified=True)
+            if record is not None:
+                previous = self._devices.get(reply["device_id"])
+                self._devices[reply["device_id"]] = record
+                recorded.append((reply, previous, record))
+        return recorded
+
+    def note_changes(self, recorded) -> None:
+        for reply, previous, record in recorded:
+            if previous is None:
+                self.log(f"  device {reply['device_id']} at {record['host']} "
+                         f"(firmware {reply['firmware'] or '?'}, proto {reply['proto']})")
+            elif previous.get("host") != record.get("host"):
+                self.log(f"  device {reply['device_id']} moved "
+                         f"{previous.get('host')} -> {record.get('host')} "
+                         f"(generation {record.get('generation')})")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Broadcast this PC so the camera node can find it")
+    ap = argparse.ArgumentParser(description="Announce this PC so the camera node can find it")
     ap.add_argument("--port", type=int, default=9999, help="must match DISCOVERY_PORT")
     ap.add_argument("--every", type=float, default=2.0, help="seconds between beacons")
     ap.add_argument("--to", action="append", default=[], metavar="ADDR",
-                    help="extra broadcast address (repeatable); 255.255.255.255 is always sent")
+                    help="extra broadcast/unicast address (repeatable); the global and the "
+                         "current subnet broadcast are always sent")
+    ap.add_argument("--no-listen", action="store_true",
+                    help="broadcast only; do not wait for device replies (old behaviour)")
+    ap.add_argument("--quiet", action="store_true", help="log only changes")
     args = ap.parse_args()
 
-    targets = ["255.255.255.255"] + args.to
+    say = (lambda *a: None) if args.quiet else print
+    beacon = Beacon(port=args.port, every=args.every, extra_targets=args.to,
+                    listen=not args.no_listen, log=print)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-
-    host = local_address()
-    payload = (MAGIC + " " + json.dumps({
-        "host": host,                    # for the device's log; the source address decides
-        "vision_port": VISION_PORT,
-        "ota_port": OTA_PORT,
-    }, separators=(",", ":"))).encode()
-
-    print(f"beacon: {host} every {args.every}s")
-    print(f"  sending  {', '.join(f'{t}:{args.port}' for t in targets)}")
-    print(f"  payload  {payload.decode()}")
+    print(f"beacon: announcing on UDP {args.port}")
+    print(f"  payload  {beacon.payload().decode()}")
     print(f"  device   uses the source address, so the firmware works on any Wi-Fi this PC is on")
-    print("ctrl-c to stop")
+    if beacon.listen:
+        print(f"  replies  recorded in {beacon.writer.path}")
+    else:
+        print("  replies  not listened for (--no-listen)")
 
-    n = 0
+    last_targets = None
     try:
         while True:
-            for target in targets:
-                try:
-                    sock.sendto(payload, (target, args.port))
-                except OSError as exc:
-                    print(f"  could not broadcast to {target}: {exc}", file=sys.stderr)
-            n += 1
-            if n % 30 == 0:                     # one line a minute at the default rate
-                print(f"  {n} beacons sent")
-            time.sleep(args.every)
+            if not beacon.send_round():
+                print("  no target to broadcast to (no address?)", file=sys.stderr)
+            if beacon.last_targets != last_targets:
+                last_targets = list(beacon.last_targets)
+                print(f"  sending  {', '.join(f'{t}:{beacon.port}' for t in last_targets)}")
+            beacon.note_changes(beacon.receive())
+            if beacon.rounds % 30 == 0:
+                say(f"  {beacon.sent} packet(s) sent, {beacon.replies} reply(ies) received")
+            time.sleep(beacon.every)
     except KeyboardInterrupt:
         print()
     finally:
-        sock.close()
+        beacon.close()
     return 0
 
 

@@ -41,6 +41,14 @@ typedef enum {
 
 typedef struct {
     /* -- identity ------------------------------------------------------- */
+    /*
+     * Identity is not the address. `device_id` is the Wi-Fi MAC, stable across reboots,
+     * DHCP changes and OTA; it is what lets the PC tell "the same board came back" from
+     * "a different board took that address". It is an identity, not an authentication -
+     * see discovery.h.
+     */
+    const char *device_id;
+    int discovery_proto;            /* 2 = replies to beacons */
     const char *firmware;
     const char *ip;
     const char *wifi_state;         /* "connected" / "disconnected" */
@@ -56,6 +64,9 @@ typedef struct {
     uint32_t beacon_count;
     int64_t beacon_last_changed_age_ms;   /* -1 = never changed */
     char beacon_last_from[64];
+    unsigned beacon_replies;        /* unicast replies sent to the PC */
+    int64_t beacon_last_reply_age_ms;
+    unsigned beacon_replies_suppressed;
 
     /* -- camera --------------------------------------------------------- */
     uint32_t cam_frames_sent;

@@ -27,7 +27,11 @@ PY_VISION="${PY_VISION:-/usr/local/Caskroom/miniconda/base/envs/vision-dev/bin/p
 ANNOTATED_PORT="${ANNOTATED_PORT:-8020}"
 # The unannotated picture, refanned-out on this PC so the board keeps its single viewer.
 RAW_PORT="${RAW_PORT:-8021}"
-SOURCE="${1:?usage: run-vision.sh http://<camera>/stream}"
+# The camera address. `auto` (the default) means "let main.py discover it and follow it";
+# an explicit URL is passed through unchanged and never replaced. The old behaviour - one URL
+# captured here and reused for every restart - meant a board that took a new DHCP lease was
+# retried at the old address until somebody reran start.sh.
+SOURCE="${1:-auto}"
 
 child=""
 stop() {

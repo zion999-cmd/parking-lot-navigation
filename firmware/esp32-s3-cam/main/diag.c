@@ -85,6 +85,9 @@ static void fill_server(diag_snapshot_t *s)
     }
 
     s->beacon_count = d.count;
+    s->beacon_replies = d.replies_sent;
+    s->beacon_last_reply_age_ms = d.last_reply_age_ms;
+    s->beacon_replies_suppressed = d.replies_suppressed;
     s->beacon_last_age_ms = d.last_age_ms;
     s->beacon_last_changed_age_ms = d.last_changed_age_ms;
     snprintf(s->beacon_last_from, sizeof(s->beacon_last_from), "%s", d.last_from);
@@ -92,8 +95,12 @@ static void fill_server(diag_snapshot_t *s)
 
 static void fill_snapshot(diag_snapshot_t *s)
 {
+    static char device_id[32];
     memset(s, 0, sizeof(*s));
 
+    discovery_device_id(device_id, sizeof(device_id));
+    s->device_id = device_id;
+    s->discovery_proto = DISCOVERY_PROTO;
     s->firmware = esp_app_get_description()->version;
     s->ip = wifi_ip_string();
     s->wifi_state = wifi_is_connected() ? "connected" : "disconnected";

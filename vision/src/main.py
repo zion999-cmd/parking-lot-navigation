@@ -53,6 +53,7 @@ import vehicle                                                 # noqa: E402
 from road_network import RoadNetwork                            # noqa: E402
 from alignment import Aligner                                    # noqa: E402
 from calibration import CalibrationApp                           # noqa: E402
+import device_registry                                       # noqa: E402
 import events as events_module                              # noqa: E402
 import runtime_diag                                          # noqa: E402
 from camera import CameraError, open_camera                      # noqa: E402
@@ -930,6 +931,23 @@ def write_state(args, results, spots, have_reference: bool, stall: float,
     return now, key
 
 
+def _discovered_stream_url() -> str:
+    """The camera stream URL *now*, for the reader's reconnect. "" when nothing is usable.
+
+    Called between reconnect attempts only. Returning "" rather than a guess keeps a stale
+    address from being retried; the diagnostics then show "the resolver has no usable
+    address", which is the truth, instead of an endless connect timeout.
+    """
+    try:
+        resolution = device_registry.Resolver().resolve()
+    except Exception as exc:                              # noqa: BLE001
+        print(f"  could not resolve the camera address: {exc}", file=sys.stderr)
+        return ""
+    if not resolution.usable:
+        return ""
+    return resolution.url + "/stream"
+
+
 def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
                        wrote, publish_error: str, stats) -> None:
     """Record this pass's facts. Called once per loop iteration, by the loop and by tests.
@@ -1132,7 +1150,12 @@ def run_edit_mode(get_frame, config_path: str, template_path: Optional[str],
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fixed-ROI parking occupancy (PoC).")
-    ap.add_argument("--source", default="http://192.168.3.118/stream")
+    ap.add_argument("--source", default=None,
+                    help="camera stream. Omitted, or --source auto, means *discover* it: the "
+                         "address is re-resolved on every reconnect, so a board that takes a "
+                         "new DHCP lease is followed instead of being retried forever. An "
+                         "explicit URL, a still image or a local camera is used verbatim and "
+                         "is never replaced")
     ap.add_argument("--backend", default="auto", choices=("auto", "opencv", "mjpeg"))
     ap.add_argument("--config", default=os.path.join(ROOT, "config", "parking_spots.json"))
     ap.add_argument("--reference", default=os.path.join(ROOT, "data", "reference", "reference.jpg"))
@@ -1382,6 +1405,27 @@ def main() -> int:
     # A still image is a legitimate source (useful for offline checks and for
     # calibrating from a saved frame), and it must not be opened as a video.
     STILL_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".pgm", ".tif", ".tiff")
+    # Three modes, and only the first one follows discovery:
+    #
+    #   explicit  --source http://... | a file | a camera index  -> used verbatim, frozen
+    #   auto      --source auto, or no --source at all            -> re-resolved per reconnect
+    #
+    # The distinction matters: replacing an operator's explicit input with "whatever the
+    # beacon found" would silently switch a laptop-camera test run onto the sandbox board.
+    source_is_auto = args.source is None or args.source.strip().lower() in ("auto", "discover")
+    if source_is_auto:
+        resolution = device_registry.Resolver().resolve()
+        args.source = (resolution.url + "/stream") if resolution.url else ""
+        if not args.source:
+            print("error: no camera address is known yet (no beacon reply, no run/camera.txt)",
+                  file=sys.stderr)
+            return 2
+        print(f"source: {args.source} (discovered: {resolution.source}, {resolution.state}"
+              f"{', device ' + resolution.device_id if resolution.device_id else ''})")
+    else:
+        args.source = args.source.strip()
+        print(f"source: {args.source} (explicit; discovery will not replace it)")
+
     use_still = args.source.lower().endswith(STILL_EXT)
     cam = None
     still_frame: Optional[np.ndarray] = None
@@ -1393,7 +1437,12 @@ def main() -> int:
         print(f"source: still image {args.source} ({still_frame.shape[1]}x{still_frame.shape[0]})")
     else:
         try:
-            cam = open_camera(args.source, backend=args.backend)
+            # Only in auto mode. Explicit input keeps the URL it was given for its whole
+            # life, which is also what makes a local camera or a file work at all.
+            resolver = None
+            if source_is_auto:
+                resolver = _discovered_stream_url
+            cam = open_camera(args.source, backend=args.backend, resolver=resolver)
         except CameraError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

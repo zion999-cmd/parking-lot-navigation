@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Camera watcher: keep the vision loop pointed at the camera, wherever it is.
 #
+# NOT part of the stack. Since P0016 main.py re-resolves the camera itself on every reconnect
+# (tools/run-vision.sh passes "auto"), so a normal deployment does not need a second vision
+# supervisor - and two of them would fight over run/camera.txt and over the board's single
+# stream slot. This script is a manual tool for the case where discovery cannot work at all:
+# run it by hand, and it will find the board by scanning and keep the hint file current.
+#
 # The board gets its address by DHCP, so 192.168.3.118 is only true until the router
 # hands out a different one. This watcher scans the local /24 for the board's status
 # page (identified by its title, "Parking Lot Camera" - not by its address) and
@@ -19,8 +25,12 @@
 # address came from; it only cares that it changed.
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
-ROOT=/Users/lancy/WorkBuddy/2026-11-14-10-09-25/parking-lot-navigation
-PY=/usr/local/Caskroom/miniconda/base/envs/vision-dev/bin/python
+# Derived from where this script lives, like run.sh and run-vision.sh. The old absolute
+# paths named a different machine's checkout, so on any other one this watcher could not write
+# run/camera.txt or start the vision loop - which is why the stack quietly depended on a single
+# start.sh run to seed the address.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PY="${PY_VISION:-/usr/local/Caskroom/miniconda/base/envs/vision-dev/bin/python}"
 LOG=/tmp/pln-camera-watch.log
 HINT=/tmp/pln-camera-hint
 RESULT=/tmp/pln-camera-result

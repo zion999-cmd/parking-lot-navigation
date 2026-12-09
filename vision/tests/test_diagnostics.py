@@ -111,7 +111,8 @@ def test_S1_every_section_is_present_and_scoped(tmp_path):
         status, doc = get_json(base + "/api/diag")
     assert status == 200
     assert doc["schema"] == diagnostics.SCHEMA
-    assert set(doc["sections"]) == {"pc", "perception", "publish", "board", "events"}
+    assert set(doc["sections"]) == {"pc", "perception", "publish", "board", "events",
+                                    "address"}
     # The rule the whole document exists to obey.
     assert "ok" not in doc and "online" not in doc, "不允许出现全局布尔状态"
     for name, sect in doc["sections"].items():

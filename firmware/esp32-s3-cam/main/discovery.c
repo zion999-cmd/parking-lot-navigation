@@ -7,12 +7,15 @@
 #include <freertos/task.h>
 
 #include <esp_log.h>
+#include <esp_mac.h>
 #include <esp_timer.h>
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 #include <sdkconfig.h>
 
+#include "ota.h"
 #include "urlhost.h"
+#include "wifi.h"
 
 /*
  * Server discovery - implementation. Read discovery.h for why this exists and
@@ -49,6 +52,9 @@ static int64_t s_seen_us;                 /* 0 = never heard a beacon */
  * nothing. These counters are the board's own, and a zero is a real, sayable answer.
  */
 static uint32_t s_beacon_count;
+/* Replies: rate limited so a burst of beacons cannot turn the board into a reflector. */
+static uint32_t s_reply_count, s_reply_suppressed;
+static int64_t s_last_reply_us;
 static int64_t s_host_changed_us;         /* 0 = the host has never changed */
 static char s_last_from[64];              /* source address of the most recent packet */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -119,6 +125,70 @@ static void note_beacon(const char *from_ip, const char *payload, int len)
     s_logged_fallback = false;
 }
 
+/*
+ * The reply. One packet in, at most one out.
+ *
+ * Why reply at all: without it the PC can only learn the board's address by scanning the
+ * subnet or trusting a cache, and the audit found three consumers doing exactly that, one of
+ * them forever. With it, the PC learns the address the same way the board learns the PC's -
+ * from a packet that arrived - and it learns *which* device sent it.
+ *
+ * Loop prevention, in order: a packet carrying " REPLY" is never treated as a request, so a
+ * reply can never trigger a reply; the reply goes to the packet's source address and port, so
+ * it cannot land in the broadcast domain and be picked up by another device; and the rate
+ * limit bounds the work even if someone floods us.
+ */
+#define REPLY_MIN_INTERVAL_US (1000 * 1000)   /* at most one reply per second */
+#define REPLY_MAX_BYTES 320
+
+void discovery_device_id(char *out, size_t size)
+{
+    if (out == NULL || size == 0) {
+        return;
+    }
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        snprintf(out, size, "esp32-unknown");
+        return;
+    }
+    snprintf(out, size, "esp32-%02x%02x%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void send_reply(int sock, const struct sockaddr_in *to)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    bool allowed = (s_last_reply_us == 0) || (now - s_last_reply_us >= REPLY_MIN_INTERVAL_US);
+    if (allowed) {
+        s_last_reply_us = now;
+        s_reply_count++;
+    } else {
+        s_reply_suppressed++;
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    if (!allowed) {
+        return;
+    }
+
+    char id[32];
+    char ip[INET_ADDRSTRLEN] = "";
+    discovery_device_id(id, sizeof(id));
+    snprintf(ip, sizeof(ip), "%s", wifi_ip_string());
+
+    char body[REPLY_MAX_BYTES];
+    int n = snprintf(body, sizeof(body),
+                     "%s" DISCOVERY_REPLY_TAG
+                     " {\"device_id\":\"%s\",\"proto\":%d,\"type\":\"camera\","
+                     "\"firmware\":\"%s\",\"ip\":\"%s\"}",
+                     MAGIC, id, DISCOVERY_PROTO, ota_running_version(), ip);
+    if (n <= 0 || n >= (int)sizeof(body)) {
+        return;                               /* never send half a reply */
+    }
+    sendto(sock, body, (size_t)n, 0, (const struct sockaddr *)to, sizeof(*to));
+}
+
 static void discovery_task(void *arg)
 {
     (void)arg;
@@ -172,10 +242,16 @@ static void discovery_task(void *arg)
             if (n < (int)sizeof(MAGIC) - 1 || strncmp(buf, MAGIC, sizeof(MAGIC) - 1) != 0) {
                 continue;                  /* someone else's broadcast */
             }
+            /* A reply is not a request. Without this, two of these devices on one network
+             * would answer each other's answers. */
+            if (strstr(buf, DISCOVERY_REPLY_TAG) != NULL) {
+                continue;
+            }
 
             char ip[INET_ADDRSTRLEN] = "";
             inet_ntoa_r(from.sin_addr, ip, sizeof(ip));
             note_beacon(ip, buf, n);
+            send_reply(sock, &from);
         }
     }
 }
@@ -207,6 +283,14 @@ void discovery_diag(discovery_diag_t *out)
 
     int64_t now = esp_timer_get_time();
     out->count = count;
+    portENTER_CRITICAL(&s_lock);
+    unsigned replies = s_reply_count;
+    unsigned suppressed = s_reply_suppressed;
+    int64_t replied = s_last_reply_us;
+    portEXIT_CRITICAL(&s_lock);
+    out->replies_sent = replies;
+    out->replies_suppressed = suppressed;
+    out->last_reply_age_ms = (replied > 0) ? (now - replied) / 1000 : -1;
     if (seen > 0) {
         out->last_age_ms = (now - seen) / 1000;
     }

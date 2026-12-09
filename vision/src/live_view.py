@@ -59,8 +59,11 @@ class _Client:
 class LiveView:
     """Serves the newest published frame as ``multipart/x-mixed-replace``."""
 
-    def __init__(self, port: int = 8020, host: str = "0.0.0.0",
+    def __init__(self, port: int = None, host: str = "0.0.0.0",
                  quality: int = 80, max_fps: float = DEFAULT_MAX_FPS) -> None:
+        if port is None:
+            import service_ports                                    # noqa: PLC0415
+            port = service_ports.ANNOTATED_PORT
         self.port = port
         self.host = host
         self.quality = quality

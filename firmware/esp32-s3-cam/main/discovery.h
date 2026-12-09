@@ -73,6 +73,28 @@ void discovery_url(const char *template_url, char *out, size_t size);
 void discovery_host(char *out, size_t size);
 
 /*
+ * The device's own stable identity, for the reply the PC listens for.
+ *
+ * This is the Wi-Fi interface MAC - stable across reboots, DHCP changes and OTA,
+ * and not something anyone can be locked out of by losing a file. It is an
+ * identity in the ordinary sense: it answers "is this the same board as before".
+ *
+ * It is NOT an authentication: a MAC is trivially forgeable and the whole
+ * discovery protocol is plain UDP on a trusted LAN. Anything that needs to be sure
+ * who it is talking to has to check something else (the OTA manifest HMAC is the
+ * only such check in this project, and it only covers firmware).
+ */
+void discovery_device_id(char *out, size_t size);
+
+/*
+ * Reply protocol. The PC broadcasts `PARKINGLOT/1 {json}`; the device answers with a
+ * unicast `PARKINGLOT/1 REPLY {json}` back to the packet's source. One packet in, at
+ * most one out, rate limited - see discovery.c.
+ */
+#define DISCOVERY_REPLY_TAG " REPLY"
+#define DISCOVERY_PROTO 2                /* 1 = broadcast only, no reply */
+
+/*
  * What the device actually heard - not what the PC sent.
  *
  * The PC side cannot answer this question and keeps being tempted to: tools/beacon.py
@@ -88,6 +110,11 @@ typedef struct {
     int64_t last_changed_age_ms; /* age of the last host change, -1 = never changed */
     char last_from[64];          /* source address of the most recent packet, "" = none */
     bool live;                   /* the last one is recent enough to be in use */
+    unsigned replies_sent;       /* unicast replies to PC beacons since boot */
+    int64_t last_reply_age_ms;   /* -1 = never replied */
+    unsigned replies_suppressed; /* rate-limited (a beacon arrived while we were inside
+                                  * the window); visible so the limit is not mistaken for
+                                  * "the PC is not broadcasting" */
 } discovery_diag_t;
 
 void discovery_diag(discovery_diag_t *out);

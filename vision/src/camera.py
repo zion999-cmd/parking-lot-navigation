@@ -87,6 +87,10 @@ class StreamStats:
     last_reconnect_at: float = 0.0
     first_frame_at: float = 0.0      # 0 = never delivered a frame at all
 
+    # -- address, when it can change under us --------------------------------
+    source_switches: int = 0         # times the URL was replaced by a re-resolution
+    last_switch_reason: str = ""     # why the URL changed (or why a switch was refused)
+
     def fps(self) -> float:
         dt = max(time.time() - self.started_at, 1e-6)
         return self.frames / dt
@@ -154,8 +158,16 @@ class MjpegHttpReader:
     _LENGTH_RE = re.compile(rb"Content-Length:\s*(\d+)", re.IGNORECASE)
 
     def __init__(self, url: str, timeout: float = 6.0, reconnect_delay: float = 1.0,
-                 threaded: bool = True):
+                 threaded: bool = True, resolver=None):
+        """`resolver` re-resolves the address on every reconnect attempt.
+
+        Supply it only when the address was *discovered*. An explicit `--source`, a still
+        image or a local camera must not be replaced by whatever discovery finds next: the
+        operator said which input to use, and a discovery service is not entitled to overrule
+        that. `main.py` decides, and leaves this None for those modes.
+        """
         self.url = url
+        self.resolver = resolver
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
         self.stats = StreamStats()
@@ -353,6 +365,23 @@ class MjpegHttpReader:
                         self.stats.skipped += 1
                     self._pending.append(frame)
 
+    def _resolve_new_url(self) -> Optional[str]:
+        """Ask the resolver for the current URL. None means "keep the one we have"."""
+        if self.resolver is None:
+            return None
+        try:
+            candidate = self.resolver()
+        except Exception as exc:                          # noqa: BLE001 - never kill the pump
+            self.stats.last_switch_reason = f"resolver raised: {type(exc).__name__}: {exc}"
+            return None
+        if not candidate:
+            self.stats.last_switch_reason = "the resolver has no usable address"
+            return None
+        if candidate == self.url:
+            return None
+        self.stats.last_switch_reason = f"{self.url} -> {candidate}"
+        return candidate
+
     def _reconnect(self) -> bool:
         """Try to get the stream back. False means not now (so the pump can stop promptly).
 
@@ -366,6 +395,15 @@ class MjpegHttpReader:
         self._close("the stream ended or failed to read")
         if self._stop.is_set():
             return False
+
+        # Ask where the camera is *now* before trying again. A board that took a new DHCP
+        # lease will never answer at the old address, so retrying it forever - which is what
+        # this used to do - is indistinguishable from a dead board.
+        candidate = self._resolve_new_url()
+        if candidate is not None:
+            self.url = candidate
+            self.stats.source_switches += 1
+
         time.sleep(self.reconnect_delay)
         if self._stop.is_set():
             return False
@@ -392,13 +430,18 @@ class MjpegHttpReader:
         return (self._width, self._height)
 
 
-def open_camera(source: str, backend: str = "auto", timeout: float = 6.0):
+def open_camera(source: str, backend: str = "auto", timeout: float = 6.0, resolver=None):
     """Open ``source``.
 
     backend:
         ``auto``   - try cv2.VideoCapture, fall back to the HTTP reader
         ``opencv`` - only cv2.VideoCapture
         ``mjpeg``  - only the HTTP multipart reader
+
+    ``resolver`` (HTTP reader only) is handed to ``MjpegHttpReader`` so the address can be
+    re-resolved between reconnects. It is ignored for the OpenCV backend, which is the local
+    camera / file case: those addresses do not change, and discovery has no business
+    replacing them.
     """
     if backend not in ("auto", "opencv", "mjpeg"):
         raise ValueError(f"unknown backend {backend!r}")
@@ -421,4 +464,4 @@ def open_camera(source: str, backend: str = "auto", timeout: float = 6.0):
 
     if not source.lower().startswith(("http://", "https://")):
         raise CameraError(f"{source!r} is not an HTTP URL and cv2.VideoCapture failed")
-    return MjpegHttpReader(source, timeout=timeout)
+    return MjpegHttpReader(source, timeout=timeout, resolver=resolver)

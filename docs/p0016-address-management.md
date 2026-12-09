@@ -1,0 +1,330 @@
+# P0016 · 统一设备发现、地址管理与网络自动恢复（实施）
+
+> 审计原文见 [`p0016-address-audit.md`](p0016-address-audit.md)。本文档写**实施后的系统**：
+> 协议、记录契约、消费者矩阵、场景验证，以及仍然做不到的事。
+>
+> 基线 `6a8eb42`。固件 `0.3.0`。标注惯例沿用审计：[源码确认] / [推断] / [待现场]。
+
+---
+
+## 1. 设计一句话
+
+**身份与地址分开，发现与验证分开，写入只有一个进程，读取每次重来。**
+
+审计发现的三处缓存（`OverviewSources`、`beacon.py`、`camera_watch.sh`）都是同一个错误的三种形态：
+把"启动时问到的地址"当成了"现在的地址"。所以这一轮的核心不是新增协议，而是：
+
+| 之前 | 现在 |
+|---|---|
+PC 只知道板子的**地址** | PC 还知道板子的 **`device_id`**（Wi-Fi MAC） |
+地址在启动时算一次 | 每一轮 / 每一拍 / 每一次重连都重算 |
+PC 扫描网段找板子 | 板子**回答**、PC 记账 |
+`run/camera.txt` 是唯一来源且多个写者 | `run/devices.json` 单一写者，`camera.txt` 降级为提示 |
+"能 ping 通" = 好了 | 发现 / 可达 / 业务恢复三件事分别确认 |
+
+---
+
+## 2. 发现协议（proto 2）
+
+```
+PC  -> 广播:9999        "PARKINGLOT/1 {"host":"<pc>","vision_port":8010,"ota_port":8000,"proto":2}"
+设备 -> PC:9999 (单播)   "PARKINGLOT/1 REPLY {"device_id":"esp32-3c71bfa1b2c3","proto":2,
+                                              "type":"camera","firmware":"0.3.0","ip":"..."}"
+```
+
+### 2.1 规则（都在代码里，不只是文档）
+
+| 规则 | 实现 |
+|---|---|
+**兼容旧固件**：请求格式没变 | `beacon.payload()` 仍然是 `MAGIC + " " + json`；0.2.89 照常能用 |
+**回复不是请求** | 固件 `discovery.c`：`strstr(buf, " REPLY") != NULL → continue`；PC `parse_reply()` 只认带 ` REPLY` 的包 |
+**不会形成循环** | 上面两条合起来：A 的回复不可能触发 B 的回复 |
+**单播回给请求方** | `sendto(sock, ..., &from)`，用的是收到的那个 `sockaddr` —— 不会落回广播域 |
+**频率有界** | 固件 `REPLY_MIN_INTERVAL_US = 1 s`；被限速的次数记在 `beacon.replies_suppressed`，所以"限速"不会被误读成"PC 没在广播" |
+**报文有界** | 固件 `REPLY_MAX_BYTES = 320`，超了就不发（不发半截包）；PC `MAX_PACKET = 512`，`recvfrom` 一次 ≤16 个 |
+**拒绝不合协议** | PC `parse_reply()`：必须是 `PARKINGLOT/1 REPLY {json}`，`device_id` 限 `[A-Za-z0-9._:-]{1,63}`，`proto` 必须是 ≥1 的 int。7 个反例在 `test_malformed_replies_are_rejected` |
+**PC 地址每轮重算** | `Beacon.payload()` 每次调 `interface_ipv4()` |
+**广播目标按网段算** | `broadcast_for(ip, netmask)`：`/24 → .255`、`/28 → .15`、`/16 → x.y.255.255`；之前写死 `.255` |
+**板子地址可作为单播目标** | `--to <board>`；`start.sh` 传的就是子网广播 + `camera.txt` 里的板子地址 |
+
+### 2.2 device_id 是什么、不是什么
+
+- **是**：`esp_read_mac(ESP_MAC_WIFI_STA)` → `esp32-3c71bfa1b2c3`。跨重启、跨 DHCP、跨 OTA 不变。
+- **是**：用来回答"回来的还是不是同一块板子"。
+- **不是**：密码学身份。MAC 可伪造，协议是明文 UDP。
+- **不是**：固件版本。`identity.device_id` / `identity.device_type` / `identity.firmware` 是三个独立字段
+  [源码确认，`/api/diag` 实测输出]。
+- **不覆盖**：谁能访问这个 LAN。这个项目的**唯一**真实认证是 OTA manifest 的 HMAC，而且只管固件。
+  见 §9「信任边界」。
+
+### 2.3 设备不参与端口协商
+
+固件的 URL 是编译期常量，发现机制**只改主机名**（`urlhost.c`，22 项主机单元测试）。
+所以端口发生变化需要重刷固件——这一点写在这里，而不是让读者从"发现成功"推断出来。
+
+---
+
+## 3. 地址记录契约
+
+`run/devices.json`，schema `p0016.devices/1`：
+
+```json
+{
+  "schema": "p0016.devices/1",
+  "generation": 7,
+  "updated_at": 1796900000,
+  "devices": {
+    "esp32-3c71bfa1b2c3": {
+      "device_id": "esp32-3c71bfa1b2c3",
+      "host": "192.168.3.118",
+      "source": "beacon-reply",
+      "type": "camera",
+      "firmware": "0.3.0",
+      "proto": 2,
+      "first_seen": 1796800000,
+      "last_seen": 1796900000,
+      "verified_at": 1796900000,
+      "generation": 7
+    }
+  }
+}
+```
+
+### 3.1 五个状态，不是一个布尔
+
+| 状态 | 含义 | 谁可以据此下结论 |
+|---|---|---|
+`verified` | **同一身份**在这个地址上被确认过（收到它的回复，或 HTTP 探针返回同一 `device_id`），且在 `STALE_AFTER_S`（20 s）内 | 可以当作"板子在这里" |
+`discovered` | 知道地址，但没有身份确认（来自 `camera.txt` 或编译期默认值） | 只能当作"试试看" |
+`stale` | 曾经 verified，但已超时 | 可以**尝试**连接（广播被过滤时它往往是唯一线索），但不能声称身份 |
+`ambiguous` | 同类型设备**不止一个**在应答 | 不能选；必须报给操作者 |
+`unknown` | 什么都不知道 | 不能连、不能猜 |
+
+`usable`（值得连）与 `verified`（可以下结论）是两个不同的判断，这是刻意的：
+广播被网络拦截时，只有 `stale` 的地址能救命，但它不足以证明对面是谁。
+
+### 3.2 单一写者
+
+`run/devices.json` 的写者**只有** `tools/beacon.py`（唯一收到回复的进程）。
+`test_only_the_beacon_owns_the_registry_writer` 会扫描 `vision/src` 与 `tools` 全树，
+任何其他模块构造 `Writer` 都会让测试失败。
+
+`run/camera.txt` 保留为**兼容提示**：只有 `start.sh`（人工 `--source`，或启动时扫到的一次）写它。
+它的内容是完整 URL，读取方仍能按旧方式工作。
+
+### 3.3 原子更新
+
+写入走 `contract.write_json`（同目录临时文件 + rename）。
+`test_the_registry_is_written_atomically` 断言没有残留临时文件；`test_a_corrupt_registry_is_treated_as_empty_not_as_fatal`
+断言文件损坏时退化为空记录而不是崩溃。
+
+### 3.4 人工固定地址
+
+`./start.sh --source http://<ip>/stream` 仍然是最高优先级的**显式**输入：
+- `start.sh` 把它写进 `run/camera.txt`（提示）；
+- `run-vision.sh` 把它原样传给 `main.py`，`main.py` 在显式模式下**不启用发现**（见 §5）。
+
+即：人工指定 → 一直用它；不指定 → 发现说了算。
+
+---
+
+## 4. 地址解析入口
+
+```
+device_registry.Resolver.resolve()  ->  Resolution(host, source, state, device, reason)
+```
+
+优先级（`Resolver.resolve`）：
+
+1. `verified` 的设备（唯一一个时）
+2. `discovered` 的设备（唯一一个时）
+3. `camera.txt` 的提示（标记 `camera-txt`）
+4. 编译期默认地址（标记 `default`，`verified=False`）
+
+**不再有任何模块自己解析地址。** 审计里的三份实现（`board_address` / `_board_address` / `_find_board`）
+已收敛为 `serve.board_resolution()` + `_board_address()`（后者是前者的兼容包装）。
+
+---
+
+## 5. 消费者迁移矩阵
+
+| 消费者 | 之前 | 现在 | 证据 |
+|---|---|---|---|
+`BoardPoller`（`/api/diag`） | 每拍重解析（已正确） | 改为走 `Resolver` | `serve.py:949`；`test_the_address_is_resolved_every_time_...` |
+`OverviewSources`（总览页 mag/RFID） | **构造时一次** | `_board_base()` 每拍重解析 | `test_the_overview_sources_re_resolve_between_ticks`（还原旧实现→失败） |
+`mag_baseline.MagPoller` | 构造时传入完整 URL | 支持 `resolver=`，每拍 `current_url()`；无可信地址时**不轮询** | `test_the_magnetometer_poller_re_resolves`、`..._does_not_poll_a_guess` |
+`main.py` / `MjpegHttpReader` | `_reconnect()` 重连同 URL | `resolver=` 在每次重连前重解析；`source_switches` 计数 | `test_the_vision_reader_follows_the_address_it_is_given` |
+`run-vision.sh` | `SOURCE="${1:?...}"` 钉死 | 默认 `auto`，交给 `main.py` | §6 |
+`start.sh` | 解析一次地址并写 `camera.txt`，之后冻结 | 传 `auto`；`find_camera()` 只作为**提示** | §6 |
+`run.sh` | `camera.txt` → 硬编码 | 不变（一次性手动启动，提示文件即其输入） | — |
+`tools/beacon.py` | 地址算一次 | 每轮重算；接收回复；唯一写者 | `test_S2_the_pc_address_is_recomputed_every_round` |
+`camera_watch.sh` | 另一台机器的绝对路径；冒充满血 supervisor | 路径由脚本位置推导；**明确标注为手动工具**，不进 `start.sh` | `test_S14_the_vision_supervisor_is_run_vison_only` |
+`label_server.py` / `tools/bench/*` / `tools/rfid/*` | 各自的 `--host` 默认值 | 保留（一次性台架工具），默认值仍是候选；`serve` 的文档把它们列出来 | 见控制台工具表 |
+端口 | `serve.py` / `qr_data.py` / `start.sh` / `live_view.py` 各写一份 | `vision/src/service_ports.py`；`start.sh` 导出环境变量 | `test_S15_the_ports_are_declared_once` |
+
+### 5.1 唯一 supervisor 与唯一写者
+
+- vision 的 supervisor 只有 `tools/run-vision.sh`（由 `start.sh` 管理）。
+- `tools/camera_watch.sh` 保留但**不是**启动流程的一部分；它是"发现彻底不可用"时的手动工具。
+- `run/devices.json` 只有 `beacon.py` 写；`run/camera.txt` 只有 `start.sh` 写。
+  `test_S14_*` 与 `test_only_the_beacon_owns_the_registry_writer` 会失败于任何回归。
+
+---
+
+## 6. 视觉连接生命周期
+
+`main.py` 有三种输入模式，只有第一种跟发现：
+
+| 模式 | 触发 | 地址行为 |
+|---|---|---|
+**auto** | 不给 `--source`，或 `--source auto` | 每次重连前用 `Resolver` 重解析；地址变了就换过去 |
+**explicit** | `--source http://...` | 原样使用，**永不替换** |
+**still / 本地** | `--source *.jpg` 或数字索引 | 原样使用，**永不替换** |
+
+[源码确认] `main.py` 的 `source_is_auto` 决定是否把 `_discovered_stream_url` 作为 `resolver=`
+传给 `open_camera()`；`MjpegHttpReader._resolve_new_url()` 在 `resolver is None` 时直接返回 `None`。
+`test_S12_*` 两条用例分别锁住这两个方向。
+
+**"连上"不等于"恢复"**：`StreamStats.connected` 是 socket 状态；`frames`/`last_frame_age_s` 是画面状态。
+地址切换后，只有**解码到新地址的帧**才让 `frames` 增长。
+`test_the_vision_reader_follows_the_address_it_is_given` 断言的是 `frames` 增长，不是 `connected`。
+
+**旧地址仍能响应但已不是目标设备**（S5）：因为身份来自 `device_id`，
+新设备在同一地址上会得到**不同的记录**，两者同时存在时状态是 `ambiguous`，
+`Resolver` 返回空地址并说明原因（`test_the_same_address_with_a_different_device_is_a_different_device`）。
+
+---
+
+## 7. 固件侧
+
+`led.c`、`qr_dynamic.c`、`ota.c` 继续每轮调 `discovery_url()`，**没有改动**其业务逻辑。
+本轮固件改动只有 `discovery.c`：
+
+- 收到请求 → 单播回复（限速 1 Hz、≤320 字节、拒绝 ` REPLY` 包）
+- `discovery_device_id()`（Wi-Fi MAC）
+- `/api/diag` 的 `identity` 增加 `device_id` / `device_type` / `discovery_proto`，
+  `beacon` 增加 `replies` / `last_reply_age_ms` / `replies_suppressed`
+
+**未改动** [按 §6 要求]：LED 颜色/亮度/映射/过期保护、QR 内容与失效原则、OTA 升级保护、
+RFID/地磁业务规则、道闸控制。
+
+固件 host 测试断言了回环规则（`tools/tests/diag_json_test.c`）：
+`strstr("PARKINGLOT/1 REPLY {}", DISCOVERY_REPLY_TAG) != NULL` 且普通请求不含它。
+
+---
+
+## 8. 场景验证（S1–S15）
+
+测试文件：`vision/tests/test_address_management.py`（39 项）+ 现有 P0015 集成测试。
+
+| 场景 | 用例 | 结果 |
+|---|---|---|
+S1 正常双向发现 | `test_S1_a_beacon_reply_records_the_device`、`test_S1_the_board_still_learns_the_pcs_address` | ✅ 真实 UDP socket |
+S2 PC 地址变化 | `test_S2_the_pc_address_is_recomputed_every_round`（含 /28 → .15） | ✅ |
+S3 板子地址变化 | `test_S3_the_registry_follows_the_device_to_a_new_address`、`test_the_vision_reader_follows_the_address_it_is_given`（两个真实 MJPEG 服务器） | ✅ |
+S4 双方同时变化 | S2 + S3 的组合；`Resolver` 无状态、每次重读 | ✅（机制上） |
+S5 旧地址有别的设备 | `test_the_same_address_with_a_different_device_is_a_different_device` | ✅ 状态 `ambiguous`，不选 |
+S6 重启换 IP 仍识别 | `test_S6_a_device_that_restarts_on_a_new_address_is_the_same_device` | ✅ |
+S7 多设备不静默选 | `test_S7_two_devices_answering_do_not_get_chosen_between` | ✅ `best()` 返回 None |
+S8 Beacon 丢失/恢复 | `test_S8_a_device_that_stops_answering_becomes_stale_and_then_recovers` | ✅ 恢复靠新观测 |
+S9 发现≠可达 | `test_S9_a_discovered_address_is_not_a_verified_one`、`test_S9_http_answering_is_not_the_same_as_the_right_device` | ✅ |
+S10 HTTP 正常但无帧 | `test_camera_distinguishes_a_stall_from_a_disconnection`、（P0015）`test_S2_*` | ✅ 不报视觉恢复 |
+S11 旧固件 | `test_S11_a_beacon_without_replies_leaves_the_consumer_on_the_hint` | ✅ 降级到提示，状态非 verified |
+S12 显式输入不被覆盖 | `test_S12_an_explicit_source_is_not_replaced_by_discovery`、`test_S12_auto_mode_does_replace_the_address` | ✅ |
+S13 手机页面 | 见 §10（提示文案，非自动迁移） | ✅ 文档 + 页面提示 |
+S14 进程生命周期 | `test_S14_the_vision_supervisor_is_run_vison_only`、`test_only_the_beacon_owns_the_registry_writer` | ✅ |
+S15 端口一致性 | `test_S15_the_ports_are_declared_once`、`test_S15_an_inconsistent_port_is_reported`、`test_start_sh_exports_the_ports_it_uses` | ✅ |
+
+**反向验证**（旧实现必须失败）：把 `OverviewSources`、`beacon.payload()`、`MagPoller.current_url()`
+分别还原成"只算一次"，对应用例立即失败（3 + 1 项）；恢复后全绿。
+
+**全量回归**：`pytest vision/tests` → **620 passed, 3 skipped**；
+`tools/tests/run.sh` → 7 组（新增回环断言）；`node nav_*` → 3 组全绿。
+
+---
+
+## 9. 信任边界（必须明说）
+
+- 协议是**明文 UDP**，没有签名、没有挑战应答、没有加密。
+- `device_id` 是 MAC，**可伪造**。声称"设备身份"仅指"同一台机器"，不指"可信机器"。
+- 适用场景：受信任的停车场局域网。**不适用**于开放/敌对网络。
+- 任何人能发广播就能让板子把 LED/QR/OTA 指向自己（OTA 有 manifest HMAC 兜底，LED/QR 没有）。
+- 这一轮**没有**引入认证，也没有假装引入了：`/api/diag` 的 `identity` 与
+  `docs/p0016-*` 都写的是 identity，不是 authentication。
+
+---
+
+## 10. 手机页面的恢复边界
+
+保持不变，也不承诺改变：
+
+- 页面用**相对路径**（`/api/route`、`../out/state.json`）和 `location.hostname`；
+- PC 换地址后，已打开的页面把请求发往**旧地址**，全部失败，刷新也不会好；
+- 二维码内容来自**请求的 Host**，而板子用 beacon 学到的地址去请求，所以**面板上的码是对的**；
+- 唯一的恢复方式是重新扫面板上的二维码或手工输入新地址。
+
+[待现场] 页面目前没有"本页地址可能已失效"的提示文案。这不在本轮批准的范围内
+（§9 只要求"明确提示重新扫码"的边界说明，见审计 §7.3 与本文档），因此**本轮未改页面**，
+仅在此记录为已知限制。
+
+---
+
+## 11. 未验证（HARDWARE BLOCKED）
+
+| 项目 | 状态 |
+|---|---|
+固件 0.3.0 编译 | ✅ `0x15c630` 字节，应用分区剩余 65% |
+固件 0.3.0 发布/刷入 | ❌ **未发布、未刷入** —— 板子不可达（ARP `incomplete`），按指示未扫描 |
+真机双向发现 | ❌ 未验证。当前所有固件侧结论来自**编译**与**主机测试**（`diag_json_test` 用真实格式化器） |
+热点/访客网络是否转发广播 | ❌ 未验证（审计 §8.3 遗留） |
+两台同类设备的真机歧义场景 | ❌ 未验证（用例用两台 fake device 覆盖了逻辑） |
+ESP32 内存/帧率对比 | ❌ 需要板子 |
+
+**主机测试通过 ≠ 硬件验收通过。** 真机验收清单见 §12。
+
+---
+
+## 12. 现场验收清单
+
+```bash
+# 1) 板子在网
+ping -c 3 192.168.3.118 ; curl -s -o /dev/null -w '%{http_code}\n' http://192.168.3.118/
+
+# 2) 刷 0.3.0（或让板子自己拉）
+curl -s -X POST http://192.168.3.118/api/ota/check
+curl -s http://192.168.3.118/ | grep -oE 'Firmware</td><td>[0-9.]+'      # 应为 0.3.0
+
+# 3) 双向发现：beacon 日志里应出现 device
+./start.sh
+./start.sh logs beacon      # 期待: device esp32-xxxxxxxxxxxx at 192.168.3.118 (firmware 0.3.0, proto 2)
+cat run/devices.json | python3 -m json.tool | head -20
+
+# 4) 板子换了地址（路由器改 DHCP 或重启板子）
+#    期待: beacon 日志 "device ... moved A -> B"，run/devices.json 的 generation 增加
+curl -s http://127.0.0.1:8010/api/diag | python3 -c "
+import json,sys; print(json.load(sys.stdin)['sections']['address'])"
+
+# 5) PC 换地址（换 WiFi）
+#    期待: beacon 日志 sending 目标变化；run/vision.log 里 source: ... (discovered: beacon-reply)
+#          /api/diag 的 address.current.source == beacon-reply
+
+# 6) 旧固件兼容（若手上有 0.2.89）
+#    期待: beacon 无 reply；address.current.source == camera-txt 或 default，
+#          state != verified，页面/诊断不声称"已确认身份"
+```
+
+---
+
+## 13. 与审计 A–F 方案的差异（为什么没有照搬）
+
+| 审计建议 | 实施 | 原因 |
+|---|---|---|
+A 删 `_find_board`、`OverviewSources` 重解析 | ✅ 做了 | 就是审计第一条 |
+B `beacon.py` 每次重算地址 | ✅ 做了，并加了回复接收 | 只重算地址不解决"PC 不知道板子是谁" |
+C `camera_watch.sh` 修路径、由 start.sh 管理 | 修路径 ✅，**不纳入启动流程** ✗ | 与"唯一 supervisor"冲突；`main.py` 现在自己跟随地址 |
+D `run-vision.sh` 每次重启重读 `camera.txt` | 改成默认 `auto`，由 `main.py` 重解析 | 重启进程不是处理地址变化的正确手段（§5 明确要求） |
+E 端口集中 | ✅ `service_ports.py` + `start.sh` 导出 | — |
+F 回退地址标注为候选 | ✅ `source: default` + `verified: False` + 文档/诊断展示 | — |
+
+审计没有预见、实施阶段补上的：**双向发现**（这是唯一能让 PC 知道"是谁"的机制）、
+**单一写者**、**ambiguous 状态**。

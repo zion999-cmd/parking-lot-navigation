@@ -55,9 +55,17 @@ class MagPoller(threading.Thread):
     detector already has a frame budget.
     """
 
-    def __init__(self, url, rate_hz=4.0, timeout=1.5):
+    def __init__(self, url, rate_hz=4.0, timeout=1.5, resolver=None):
+        """`url` is either a full URL or a path like "/api/mag".
+
+        With a `resolver` (a callable returning the current base URL, or "" when there is
+        nothing trustworthy), the base is asked for on every poll rather than captured here.
+        Capturing it is what made the overview page keep reading the old board after the
+        address changed - the poller was working perfectly, at an address nobody was on.
+        """
         super().__init__(daemon=True, name="mag-poller")
         self.url = url
+        self.resolver = resolver
         self.period = 1.0 / max(rate_hz, 0.5)
         self.timeout = timeout
         self._stop = threading.Event()
@@ -68,11 +76,33 @@ class MagPoller(threading.Thread):
         self._duplicates = 0
         self._scales = {}
 
+    def current_url(self) -> str:
+        """The URL for this poll, with the base re-resolved when a resolver was supplied."""
+        if self.resolver is None:
+            return self.url
+        try:
+            base = (self.resolver() or "").rstrip("/")
+        except Exception:                                # noqa: BLE001 - a resolver must not kill the poller
+            base = ""
+        if not base:
+            return ""
+        if self.url.startswith("http://") or self.url.startswith("https://"):
+            return self.url
+        return base + self.url
+
     # -- thread -------------------------------------------------------------------------
     def run(self):
         while not self._stop.is_set():
+            url = self.current_url()
+            if not url:
+                # Nothing to trust: do not poll a guess. The readings go stale by
+                # themselves, which is the honest outcome.
+                with self._lock:
+                    self._last_error = "no device address is currently usable"
+                self._stop.wait(self.period)
+                continue
             try:
-                with urllib.request.urlopen(self.url, timeout=self.timeout) as response:
+                with urllib.request.urlopen(url, timeout=self.timeout) as response:
                     document = json.loads(response.read().decode("utf-8"))
             except Exception as exc:                     # noqa: BLE001 - a miss is data too
                 with self._lock:

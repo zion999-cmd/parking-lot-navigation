@@ -50,10 +50,16 @@ RUN="$ROOT/run"
 PY_VISION="${PY_VISION:-/usr/local/Caskroom/miniconda/base/envs/vision-dev/bin/python}"
 PY_SYS="${PY_SYS:-python3}"
 
-VISION_PORT=8010
-ANNOTATED_PORT=8020
-OTA_PORT=8000
-BEACON_PORT=9999
+# One definition, exported so serve.py, main.py, qr_data, the beacon and the OTA server all
+# read the same numbers (vision/src/service_ports.py). Changing a port here changes it
+# everywhere on the PC; the firmware's compiled-in URLs still carry these numbers, which is
+# why a port change needs a firmware rebuild - see docs/p0016-address-audit.md.
+VISION_PORT="${VISION_PORT:-8010}"
+ANNOTATED_PORT="${ANNOTATED_PORT:-8020}"
+RAW_PORT="${RAW_PORT:-8021}"
+OTA_PORT="${OTA_PORT:-8000}"
+BEACON_PORT="${BEACON_PORT:-9999}"
+export VISION_PORT ANNOTATED_PORT RAW_PORT OTA_PORT BEACON_PORT
 
 # The normal stack is serve + vision + beacon + OTA. label is always opt-in.
 # --no-ota / --no-beacon are the explicit escape hatches.
@@ -479,14 +485,18 @@ print_services() {
 # stream slot, so it has to step aside first - otherwise the editor would be the
 # second viewer and the board would (correctly) refuse it with 409.
 cmd_edit() {
+    # Same rule as the stack: an explicit --source is used verbatim, otherwise main.py
+    # discovers the camera. The editor needs *a* camera, so it still fails early when the
+    # LAN has none - main.py would only fail a moment later with a worse message.
     local source="$OPT_SOURCE"
     if [ -z "$source" ]; then
-        say "  finding the camera on the LAN ..."
-        source="$(find_camera)" || source=""
-        if [ -z "$source" ]; then
+        say "  looking for the camera on the LAN ..."
+        found="$(find_camera)" || found=""
+        if [ -z "$found" ]; then
             warn "no camera found. give it explicitly:  ./start.sh edit --source http://<ip>/stream"
             return 1
         fi
+        source="auto"
     fi
 
     cmd_stop 0 >/dev/null 2>&1 || true
@@ -556,25 +566,23 @@ cmd_start() {
         esac
     fi
     if [ -z "$source" ]; then
-        say "  finding the camera on the LAN ..."
-        # find_camera writes exactly one URL to stdout; anything else in there is a bug, and it
-        # has happened - a warning was printed to stdout and captured, so the "URL" handed to
-        # main.py was the warning's text, which failed as an HTTP URL and took the service down
-        # into the restart loop. Validate rather than trust.
-        source="$(find_camera)" || source=""
-        case "$source" in
-            http*) ;;
-            "")    ;;
-            *)     warn "camera resolution returned something that is not a URL: $source" >&2
-                   source="" ;;
+        # No explicit --source: hand "auto" to main.py and let it discover, and follow, the
+        # camera itself. That is the point of P0016 - the vision loop re-resolves on every
+        # reconnect, so a board that takes a new DHCP lease is followed instead of being
+        # retried at an address nobody is on. start.sh no longer picks an address and
+        # freezes it for the life of the process.
+        #
+        # find_camera() still runs, once: it reports what the LAN looks like and seeds the
+        # hint file for the tools that take an address as an argument. It is a hint -
+        # main.py prefers the registry and ignores it when discovery has an answer.
+        say "  looking for the camera on the LAN (main.py will follow it if it moves) ..."
+        found="$(find_camera)" || found=""
+        case "$found" in
+            http*) info "camera hint: $found"; printf '%s' "$found" > "$RUN/camera.txt" ;;
+            "")    warn "no camera answered just now; main.py will keep looking" ;;
+            *)     warn "camera resolution returned something that is not a URL: $found" >&2 ;;
         esac
-        if [ -z "$source" ]; then
-            warn "no camera found. Is the board powered and on this Wi-Fi?"
-            warn "give it explicitly:  ./start.sh --source http://<ip>/stream"
-        else
-            info "camera: $source"
-            printf '%s' "$source" > "$RUN/camera.txt"
-        fi
+        source="auto"
     fi
 
     if [ -n "$source" ]; then

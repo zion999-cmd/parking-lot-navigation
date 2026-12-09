@@ -61,7 +61,10 @@ def navigation_url(host: str) -> str:
     if ":" in hostname and not hostname.startswith("["):
         authority = f"[{hostname}]" + (f":{port}" if port is not None else "")
     if port is None:
-        authority += ":8010"
+        # The port comes from one place; see service_ports. A QR that names a port nothing
+        # listens on is the failure nobody notices until a phone scans it.
+        import service_ports                                        # noqa: PLC0415
+        authority += f":{service_ports.HTTP_PORT}"
     return f"http://{authority}/go"
 
 

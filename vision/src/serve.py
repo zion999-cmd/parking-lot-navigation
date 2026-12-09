@@ -43,12 +43,14 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import contract
+import device_registry
 import diagnostics
 import events as events_module
 import nav_lifecycle                                            # noqa: E402
 import overview                                                 # noqa: E402
 import mag_baseline                                             # noqa: E402
 import qr_data                                                  # noqa: E402
+import service_ports                                            # noqa: E402
 import route                                                    # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -92,6 +94,7 @@ DOC_ALLOW = (
     "p0014-field-investigation.md",
     "diagnostics.md",
     "p0016-address-audit.md",
+    "p0016-address-management.md",
 )
 
 DOCS_PATH = "/docs/"
@@ -99,7 +102,7 @@ DOCS_PATH = "/docs/"
 # serve.py's own listening port, for the copy-pasteable examples on the console. The page cannot know
 # the port it was served from before main() parsed --port, and a placeholder in a command someone is
 # meant to paste is worse than a fixed default that is wrong only if they changed it.
-DEFAULT_PORT = 8010
+DEFAULT_PORT = service_ports.HTTP_PORT
 PUBLIC_BASE = "http://127.0.0.1:%d" % DEFAULT_PORT
 
 _DOC_NOTES = {
@@ -114,7 +117,9 @@ _DOC_NOTES = {
     "audit-2026-10-20.md": "2026-10-20 审计记录",
     "benchmark-plan-2026-10-20.md": "2026-10-20 基准计划",
     "p0016-address-audit.md": ("P0016 地址管理审计：网络拓扑、地址来源与消费者矩阵、"
-                               "生命周期、网络变化场景、已确认问题与最小改动建议（未实施）"),
+                               "生命周期、网络变化场景、已确认问题与最小改动建议"),
+    "p0016-address-management.md": ("P0016 实施：双向发现协议、设备记录契约、消费者迁移矩阵、"
+                                    "S1–S15 验证与现场验收清单"),
     "diagnostics.md": ("P0015 运行诊断：三个契约、五类来源、三条硬规则、请求预算、"
                        "故障注入 S1–S10 与性能对比"),
     "p0014-field-investigation.md": ("P0014 现场异常调查：为什么「板子不可达」与「状态文件在更新」可以同时成立"
@@ -563,18 +568,21 @@ def start_commands() -> list:
     return sorted(set(re.findall(r"^\s+(\w+)\)", dispatch, re.M)))
 
 
+def board_resolution(now=None):
+    """The one place this server asks where the board is.
+
+    Replaces three implementations the audit found in this file: `board_address()` (returned
+    a url and a source string), `_board_address()` (returned just the url) and `_find_board()`
+    (a second copy with a bare default). All three read run/camera.txt; only one of them said
+    where the answer came from, and the one that did not was the one the overview page used.
+    """
+    return device_registry.Resolver(now=now).resolve(now)
+
+
 def board_address() -> tuple:
-    """Where the board is, and how we know. Same rule as every other tool in this tree."""
-    cache = os.path.join(REPO, "run", "camera.txt")
-    try:
-        with open(cache, encoding="utf-8") as handle:
-            cached = handle.read().strip()
-        if "://" in cached:
-            host = cached.split("://", 1)[1].split("/", 1)[0]
-            return f"http://{host}", "run/camera.txt"
-    except OSError:
-        pass
-    return "http://192.168.3.118", "编译期默认值（run/camera.txt 不存在）"
+    """(url, source) - kept because the console and its tests read it that way."""
+    resolution = board_resolution()
+    return resolution.url or f"http://{device_registry.DEFAULT_HOST}", resolution.source
 
 
 def _esc(text: str) -> str:
@@ -830,20 +838,26 @@ class OverviewSources:
     Both are read-only; nothing here writes to main.py's state, the baseline or the reader.
     """
 
-    def __init__(self):
-        self.board = _find_board()
+    def __init__(self, resolver=None):
+        # Re-resolved on every tick, not once here. The audit's first finding was exactly
+        # this line: a board address captured at construction meant the overview page kept
+        # asking the old host forever while every other consumer had moved.
+        self._resolver = resolver or device_registry.Resolver()
+        self.board = ""
         self.poller = None
         self.baseline = None
         self.judge = None
         self.mapping = {}
         self.presence = None
         self.presence_module = None
-        if self.board:
-            try:
-                self.poller = mag_baseline.MagPoller(f"{self.board}/api/mag")
-                self.poller.start()
-            except Exception:                          # noqa: BLE001
-                self.poller = None
+        try:
+            # The poller asks the resolver itself, so a change of address is picked up
+            # between two samples rather than at the next restart.
+            self.poller = mag_baseline.MagPoller(
+                "/api/mag", resolver=lambda: self._board_base())
+            self.poller.start()
+        except Exception:                              # noqa: BLE001
+            self.poller = None
         self.baseline = mag_baseline.MagBaseline.load(MAG_BASELINE_PATH)
         self.mapping = _load_mapping()
         self.judge = mag_baseline.MagJudge(self.baseline)
@@ -860,9 +874,17 @@ class OverviewSources:
         except Exception:                              # noqa: BLE001
             self.presence = None
 
+    def _board_base(self) -> str:
+        """Where the board is now, as a base URL, or "" when there is nothing to trust."""
+        resolution = self._resolver.resolve()
+        self.board = resolution.url
+        self.resolution = resolution
+        return resolution.url if resolution.usable else ""
+
     def _tick(self, period=0.25):
         while not self._stop.is_set():
             try:
+                self._board_base()
                 if self.poller is not None and self.judge is not None:
                     now = time.time()
                     self._states = self.judge.update(self.poller.snapshot(now), now)
@@ -876,9 +898,10 @@ class OverviewSources:
         return self._states, self.mapping, self.baseline
 
     def rfid(self):
-        if not self.board:
+        base = self._board_base()
+        if not base:
             return None
-        document = _http_json(f"{self.board}/api/rfid")
+        document = _http_json(f"{base}/api/rfid")
         if self.presence is not None:
             self.presence.update(document)
         return document
@@ -893,28 +916,13 @@ def _http_json(url, timeout=2.0):
 
 
 def _board_address() -> str:
-    """Where the board is *now*. Re-read every call: the address comes from DHCP.
+    """Where the board is *now*, re-resolved on every call.
 
-    Uses the same discovery as every other tool in this tree - run/camera.txt, which
-    --source and tools/camera_watch.sh both maintain - rather than caching a value resolved
-    at startup. A cached address is how a console ends up asking a host nobody is listening
-    on, and how a board that returns on a new address inherits the old one's readings.
+    Delegates to the registry, which is the only thing that knows a device identity as well
+    as an address. A cached answer here is how a console ends up asking a host nobody is
+    listening on.
     """
-    host, _source = board_address()
-    return host
-
-
-def _find_board():
-    """Same discovery the other tools use: run/camera.txt first, then the usual address."""
-    cache = os.path.join(os.path.dirname(ROOT), "run", "camera.txt")
-    try:
-        with open(cache, encoding="utf-8") as handle:
-            cached = handle.read().strip()
-        if "://" in cached:
-            return cached.split("://", 1)[0] + "://" + cached.split("://", 1)[1].split("/", 1)[0]
-    except OSError:
-        pass
-    return "http://192.168.3.118"
+    return board_resolution().url
 
 
 def _load_mapping():

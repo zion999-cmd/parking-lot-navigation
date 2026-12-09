@@ -6,6 +6,7 @@
  * that still parses. All three are checkable here, on a laptop, with no hardware.
  */
 #include "diag.h"
+#include "discovery.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +42,9 @@ int main(void)
     memset(&s, 0, sizeof(s));
 
     /* -- everything absent -------------------------------------------------- */
-    s.firmware = "0.2.86";
+    s.device_id = "esp32-aabbccddeeff";
+    s.discovery_proto = 2;
+    s.firmware = "0.3.0";
     s.ip = "192.168.3.118";
     s.wifi_state = "disconnected";
     s.rssi_dbm = -127;
@@ -82,6 +85,9 @@ int main(void)
     int n = diag_json(&s, doc, sizeof(doc));
     check(n > 0 && n < (int)sizeof(doc), "fits in the buffer");
     check_contains(doc, "\"schema\":\"p0015.diag/1\"", "carries a schema");
+    check_contains(doc, "\"device_id\":\"esp32-aabbccddeeff\"", "identity is not the address");
+    check_contains(doc, "\"device_type\":\"camera\"", "the type is its own field");
+    check_contains(doc, "\"discovery_proto\":2", "the protocol version is stated");
     check_contains(doc, "\"source\":\"board\"", "says where it came from");
     check_contains(doc, "\"last_age_ms\":null", "never heard a beacon is null, not 0");
     check_contains(doc, "\"certainty\":\"unknown\"", "unmeasured things say unknown");
@@ -99,6 +105,8 @@ int main(void)
     s.server_from_beacon = 1;
     s.beacon_count = 412;
     s.beacon_last_age_ms = 900;
+    s.beacon_replies = 402;
+    s.beacon_last_reply_age_ms = 900;
     s.beacon_last_changed_age_ms = 55000;
     strcpy(s.beacon_last_from, "192.168.3.102");
     s.cam_fps = 27.5f;
@@ -180,6 +188,7 @@ int main(void)
     /* -- escaping ----------------------------------------------------------- */
     diag_snapshot_t evil;
     memset(&evil, 0, sizeof(evil));
+    evil.device_id = "esp32-00";
     evil.firmware = "1.0\"quoted\\and\nnewline";
     evil.ip = "1.2.3.4";
     evil.wifi_state = "connected";
@@ -224,6 +233,13 @@ int main(void)
     }
     check(depth == 0, "braces balance after escaping");
     check(in_string == 0, "no unterminated string after escaping");
+
+    /* The loop-prevention rule the device relies on: a reply is not a request. */
+    check(strstr("PARKINGLOT/1 REPLY {}", DISCOVERY_REPLY_TAG) != NULL,
+          "a reply packet is recognisable");
+    check(strstr("PARKINGLOT/1 {\"host\":\"1.2.3.4\"}", DISCOVERY_REPLY_TAG) == NULL,
+          "a request is not mistaken for a reply");
+    check(DISCOVERY_PROTO == 2, "the reply protocol version is stated");
 
     printf(failures ? "\n  %d failure(s)\n" : "\n  all diag_json checks passed\n", failures);
     return failures ? 1 : 0;

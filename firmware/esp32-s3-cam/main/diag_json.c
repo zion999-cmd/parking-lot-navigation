@@ -97,7 +97,9 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
 
     APPEND("{\"schema\":\"p0015.diag/1\",\"source\":\"board\",");
     APPEND("\"identity\":{");
-    APPEND("\"firmware\":");            n += put_json_string(out + n, size - (size_t)n, s->firmware ? s->firmware : "");
+    APPEND("\"device_id\":");           n += put_json_string(out + n, size - (size_t)n, s->device_id ? s->device_id : "");
+    APPEND(",\"device_type\":\"camera\",\"discovery_proto\":%d", s->discovery_proto);
+    APPEND(",\"firmware\":");            n += put_json_string(out + n, size - (size_t)n, s->firmware ? s->firmware : "");
     APPEND(",\"ip\":");                 n += put_json_string(out + n, size - (size_t)n, s->ip ? s->ip : "");
     APPEND(",\"wifi\":");               n += put_json_string(out + n, size - (size_t)n, s->wifi_state ? s->wifi_state : "");
     APPEND(",\"wifi_configured\":%s", s->wifi_configured ? "true" : "false");
@@ -124,6 +126,10 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     n += put_age(out, size, n, s->beacon_last_age_ms);
     APPEND(",\"last_from\":");
     n += put_json_string(out + n, size - (size_t)n, s->beacon_last_from);
+    APPEND(",\"replies\":%u", (unsigned)s->beacon_replies);
+    APPEND(",\"last_reply_age_ms\":");
+    n += put_age(out, size, n, s->beacon_last_reply_age_ms);
+    APPEND(",\"replies_suppressed\":%u", (unsigned)s->beacon_replies_suppressed);
     APPEND(",\"last_changed_age_ms\":");
     n += put_age(out, size, n, s->beacon_last_changed_age_ms);
     APPEND(",\"certainty\":\"%s\"", s->beacon_count ? "known" : "unknown");

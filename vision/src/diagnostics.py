@@ -510,6 +510,7 @@ def build(runtime_path: Optional[str], state_path: Optional[str],
     # read of the cache. A page refresh must not add a request to the board.
     safe("board", lambda: board.peek(now))
     safe("events", lambda: _events_section(events, now))
+    safe("address", lambda: _address_section(now))
 
     document = {
         "schema": SCHEMA,
@@ -661,6 +662,51 @@ def _publish_section(runtime: Optional[dict], state: Optional[dict],
         "diagnostics_write_failures": diag_detail.get("failures", 0),
         "diagnostics_write_age_s": diag_detail.get("last_success_age_s"),
         "historical": bool(runtime_stale),
+    }
+
+
+def _address_section(now: float) -> dict:
+    """Where the board is, on what evidence, and how sure - the P0016 addition.
+
+    Deliberately small: it reports the record that already exists rather than measuring
+    anything itself. A second source of truth here would be the same mistake the audit found
+    in the four copy-pasted resolvers.
+    """
+    import device_registry                                       # noqa: PLC0415 - optional
+    resolution = device_registry.Resolver().resolve(now)
+    registry = device_registry.Registry()
+    devices = []
+    for device in registry.devices().values():
+        if not isinstance(device, dict):
+            continue
+        devices.append({
+            "device_id": device.get("device_id"),
+            "host": device.get("host"),
+            "source": device.get("source"),
+            "state": registry.state_of(device, now),
+            "generation": device.get("generation"),
+            "firmware": device.get("firmware"),
+            "proto": device.get("proto"),
+            "last_seen_age_s": _age(now, device.get("last_seen")),
+            "verified_age_s": _age(now, device.get("verified_at")),
+        })
+    return {
+        "certainty": "observed" if resolution.host else "unknown",
+        "source": resolution.source,
+        "age_s": None,
+        "reason": resolution.reason,
+        "current": {
+            "host": resolution.host,
+            "source": resolution.source,
+            "state": resolution.state,
+            "device_id": resolution.device_id,
+            "usable": resolution.usable,
+            "verified": resolution.verified,
+        },
+        "devices": devices,
+        "ambiguous": len(registry.ambiguity(now)) > 1,
+        "registry_path": registry.path,
+        "stale_after_s": device_registry.STALE_AFTER_S,
     }
 
 
