@@ -980,10 +980,19 @@ def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
             reason = getattr(stats, "last_disconnect_reason", "") or "the stream is not open"
             observations.append(("video_link", "reconnecting", reason))
 
-    for event in event_log.note_many(observations):
+    written = event_log.note_many(observations)
+    for event in written:
         print(f"  event {event['source']}: {event['from']} -> {event['to']}"
               f"{'  (' + event['reason'] + ')' if event['reason'] else ''}",
               file=sys.stderr)
+
+    # Persist them. Without this the ring only ever existed in this process's memory: the
+    # events were recorded, printed, and lost on exit - and a reader that re-reads the file
+    # (which is how the diagnostics page sees them) saw nothing at all.
+    #
+    # flush() no-ops unless something changed, and on a failed write it leaves the ring dirty,
+    # so the next pass retries. Both are properties of flush(); this only has to call it.
+    event_log.flush()
 
 
 def bay_pitch_of(spots: List[Spot]) -> Optional[float]:

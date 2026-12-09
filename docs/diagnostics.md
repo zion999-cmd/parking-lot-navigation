@@ -440,6 +440,16 @@ LED 两条全黑链路哪条成立 | ❌ 仍未证实 | 需要串口 `led=` 与 
 三处都做了"临时还原旧实现 → 测试必须失败"的验证：
 还原 #39/#41 → 2 项失败；还原 #42 → 3 项失败；恢复后全绿。
 
+### 第四轮（提取时丢了一次 flush）
+
+| # | 缺陷 | 整改 | 会失败的测试 |
+|---|---|---|---|
+44 | 把 `record_diagnostics()` 从主循环提取出来时，**没有把 `event_log.flush()` 一起搬进去**：事件进了内存环形缓冲、被打印、然后随进程消失。所有读者都是**重新读文件**的（页面、`MergedEvents`、`Logs`），所以磁盘上永远没有事件 | 恢复 `flush()`；`dirty` 门禁与"写失败保留 dirty、下遍重试"都仍是 `flush()` 自己的语义 | `test_record_diagnostics_persists_its_events`（用**另一个** `EventLog` 实例从磁盘重载）、`test_a_failed_event_write_is_retried_on_the_next_pass`、`test_a_pass_with_nothing_to_say_writes_nothing` |
+
+这一条的关键在测试写法：**只检查原实例的内存曾经会通过**（内存里确实有事件）。测试必须新建一个
+`EventLog(path)` 从磁盘读，才能证明写入发生过。端到端也验证过：真跑 `main.py` 后
+`events.json` 落盘 495 字节 3 条事件；注入停帧后变成 6 条，含 `frames -> stalled`。
+
 ## 11. 现场操作（Owner 需要做的）
 
 板子在整改期间不可达（`ping` 100% 丢包、ARP `incomplete`），所以固件**没有刷入**。

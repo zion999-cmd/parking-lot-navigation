@@ -1346,3 +1346,77 @@ def test_peek_and_set_host_mutate_the_cache_under_the_same_lock():
     finished.set()
     assert changed.wait(5), "set_host() then proceeded"
     assert poller.host == "http://two"
+
+
+# ---------------------------------------------------------------------------
+# 14. The loop's events reach the disk, not just the ring
+# ---------------------------------------------------------------------------
+
+def test_record_diagnostics_persists_its_events(tmp_path):
+    """Re-load from a *separate* EventLog instance: the only thing that proves a write.
+
+    Extracting record_diagnostics() out of the loop dropped the event_log.flush() that used to
+    follow it, so events were appended to the in-memory ring, printed, and never written. Every
+    reader re-reads the file (that is how the page sees events at all), so nothing was visible -
+    while a test that only inspected the original instance would have passed.
+    """
+    path = str(tmp_path / "events.json")
+    writer = events_module.EventLog(path)
+    stats = LoopStats(connected=True, reconnects=1)
+
+    # Two transitions: a stall, then frames again.
+    vision_main.record_diagnostics(None, writer, got_new_frame=False, stall=9.0,
+                                   wrote=(time.time(), "k"), publish_error="",
+                                   stats=stats)
+    assert len(writer) >= 2, "the events were recorded in memory"
+
+    # The file must exist and contain them, as seen by a different instance.
+    reader = events_module.EventLog(path)
+    assert len(reader) >= 2, (
+        "the events never reached the disk - record_diagnostics() is not flushing")
+    assert reader.last("video") == "stalled", reader.state()
+    assert reader.last("video_link") == "connected"
+    assert reader.last("publish") == "ok"
+
+    # A second transition, and the file follows.
+    vision_main.record_diagnostics(None, writer, got_new_frame=True, stall=0.0,
+                                   wrote=None, publish_error="", stats=stats)
+    reloaded = events_module.EventLog(path)
+    assert reloaded.last("video") == "frames", "a later transition is persisted too"
+    assert len(reloaded) > len(reader), "and the file grew"
+
+    # A third instance reads the same thing: this is what the page and MergedEvents do.
+    merged = events_module.MergedEvents([path])
+    assert merged.last("video") == "frames"
+    assert merged.state()["video_link"] == "connected"
+
+
+def test_a_pass_with_nothing_to_say_writes_nothing(tmp_path):
+    """The dirty gate has to keep working: no transition, no file write."""
+    path = str(tmp_path / "events.json")
+    log = events_module.EventLog(path)
+    stats = LoopStats(connected=True, reconnects=0)
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0, wrote=None,
+                                   publish_error="", stats=stats)
+    stamp = os.path.getmtime(path)
+    time.sleep(0.02)
+    for _ in range(5):                     # identical state: no transitions
+        vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0, wrote=None,
+                                       publish_error="", stats=stats)
+    assert os.path.getmtime(path) == stamp, "an unchanged state must not rewrite the file"
+
+
+def test_a_failed_event_write_is_retried_on_the_next_pass(tmp_path):
+    """flush() leaves the ring dirty when the write fails, so the next call tries again."""
+    target = tmp_path / "events-dir"
+    target.mkdir()                          # a directory: the write can never succeed
+    log = events_module.EventLog(str(target))
+    stats = LoopStats(connected=True, reconnects=0)
+    vision_main.record_diagnostics(None, log, got_new_frame=False, stall=9.0, wrote=None,
+                                   publish_error="", stats=stats)
+    assert log._dirty is True, "a failed write must leave the ring dirty for the next pass"
+    assert log._write_failures == 1
+    # It must not raise into the loop, and it must try again.
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0, wrote=None,
+                                   publish_error="", stats=stats)
+    assert log._write_failures == 2, "the retry happened"
