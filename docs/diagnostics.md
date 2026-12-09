@@ -215,7 +215,7 @@ HTTP 200 加任意 JSON 不是诊断。文档必须带 `schema: p0015.diag/1`、
 | 谁 | 频率 | 为什么 |
 |---|---|---|
 **后台采集线程（`BoardPoller.start()`）** | 0.5 秒一拍，实际请求受 1 秒预算限制 | 见下 |
-浏览器读诊断 | **0 次额外请求**（只读快照） | 页面刷新不能消耗采集预算 |
+浏览器读诊断 | **0 次额外请求**（只读快照，且在锁内解析地址） | 页面刷新不能消耗采集预算 |
 `main.py` 写 runtime_diag | ≤ 2 次/秒 | 与状态文档同一套节流思路 |
 `main.py` 写 events | 只在转换时 | 稳态下不写 |
 `GET /api/diag`（PC 聚合） | 页面 2 秒一次 | 与文档能变化的速率一致 |
@@ -426,6 +426,19 @@ LED 两条全黑链路哪条成立 | ❌ 仍未证实 | 需要串口 `led=` 与 
 36 | 首帧到达前不发布诊断 | `frame is None` 分支也写 | `test_the_runtime_document_exists_before_the_first_frame` |
 37 | `_age()` 接受 NaN/Infinity | `math.isfinite` 门禁 | `test_age_rejects_non_finite_values` |
 38 | 测试用手写 JSON 驱动消费者，与被测契约脱节 | 测试现场编译固件格式化器生成文档 | `test_diagnostics_truth.py` 的模块级 fixture |
+
+### 第三轮（三处生产接线错误）
+
+| # | 缺陷 | 整改 | 会失败的测试 |
+|---|---|---|---|
+39 | `note_state_write()` 每帧调用，**被节流跳过的遍也计一次写入尝试**，`last_success_at` 每帧刷新 | 只在 `write_state()` 真的写了时调用；跳过不计数、不刷新、`ok` 保持 `None` | `test_a_throttled_write_is_not_counted_as_a_write` |
+40 | 节流遍仍会生成 `publish: ok` 事件 → 假恢复 | 只有真写入才产生 publish 事件 | `test_no_publish_event_is_emitted_for_a_throttled_pass` |
+41 | `video_link` 用**累计** `reconnects` 判断当前连接 | 用 `stats.connected` 实时状态；`reconnects` 只作历史 | `test_video_link_follows_the_live_connection_not_the_counter` |
+42 | `_observation()` 把未建立的 pipeline 判成 `ok`（循环从 `ok` 开始，遇 `not-reached` 直接 break） | 只有四个必要阶段**全部** `ok` 才报 `ok`；否则 `failed` 阶段或 `unknown`；`unknown` 不产生事件 | `test_the_led_pipeline_reports_ok_only_when_it_is_established`（9 个参数化用例）、`test_an_unestablished_pipeline_produces_no_led_event` |
+43 | `peek()` 在**取锁之前**访问 `self.host`，而 host 属性会改缓存；`set_host()` 完全不加锁 | 两者都进同一把锁 | `test_peek_and_set_host_mutate_the_cache_under_the_same_lock` |
+
+三处都做了"临时还原旧实现 → 测试必须失败"的验证：
+还原 #39/#41 → 2 项失败；还原 #42 → 3 项失败；恢复后全绿。
 
 ## 11. 现场操作（Owner 需要做的）
 

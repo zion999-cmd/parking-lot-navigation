@@ -205,10 +205,13 @@ class BoardPoller:
         budget, and a page left open on a phone must not be able to spend it.
         """
         now = now if now is not None else time.time()
-        host = self.host
-        if not host:
-            return self._unknown("no board address is known")
         with self._lock:
+            # Resolved *inside* the lock. The host property drops the cache when the address
+            # moves, so reading it outside meant peek() could mutate the cache - and could
+            # interleave with a fetch to produce a document attributed to the wrong device.
+            host = self.host
+            if not host:
+                return self._unknown("no board address is known")
             if self._document is not None and self._requested_host != host:
                 # The address moved while we were holding readings from the old device.
                 self._document = None
@@ -220,11 +223,14 @@ class BoardPoller:
             return self._describe(now)
 
     def set_host(self, host: str) -> None:
+        """Change the address. Same lock as the cache: an address change and a fetch must not
+        interleave, or one device's document ends up filed under the other's address."""
         host = (host or "").rstrip("/")
-        if host != self._host:
-            self._document = None
-            self._requested_host = ""
-            self._host = host
+        with self._lock:
+            if host != self._host:
+                self._document = None
+                self._requested_host = ""
+                self._host = host
 
     # -- the request --------------------------------------------------------
 
@@ -318,18 +324,27 @@ class BoardPoller:
         beacon = document.get("beacon") or {}
         server = document.get("server") or {}
 
-        # The first stage that did not succeed names the fault, in pipeline order.
-        fetch = "ok"
-        for stage in ("http", "json", "spots", "fresh"):
-            value = pipeline.get(stage)
-            if value is None:
-                fetch = "unknown"
-                break
-            if value == "not-reached":
-                break                     # an earlier stage already answered
-            if value == "failed":
-                fetch = stage
-                break
+        # The stages, in order. "ok" must be *established*, not assumed: the first version
+        # started from "ok" and broke out of the loop on "not-reached", so a pipeline that
+        # had not run yet - every stage absent - fell out with fetch still "ok", and the
+        # event log recorded a recovery that never happened.
+        #
+        # Three answers are possible per stage and they are not interchangeable:
+        #   "ok"          reached and succeeded
+        #   "failed"      reached and failed           -> the fault is this stage
+        #   "not-reached" an earlier stage answered    -> say nothing about it
+        # and a missing stage means the board did not tell us, which is also nothing to
+        # report: no evidence is not evidence of success.
+        stages = ("http", "json", "spots", "fresh")
+        values = [pipeline.get(stage) for stage in stages]
+        if "failed" in values:
+            fetch = stages[values.index("failed")]
+        elif all(value == "ok" for value in values):
+            fetch = "ok"                      # every necessary stage succeeded
+        else:
+            # Missing, unknown, or never reached: the document does not establish that the
+            # LED is working, so no event may claim it is.
+            fetch = "unknown"
 
         route_state = "not-fetched"
         if route.get("http") == "ok" and route.get("parsed") == "ok":

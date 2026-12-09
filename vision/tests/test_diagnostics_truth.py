@@ -1123,3 +1123,226 @@ def test_age_rejects_non_finite_values():
                   "nan", "inf", "-inf", "Infinity"):
         assert diagnostics._age(now, value) is None, value
     assert diagnostics._age(now, now - 1) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 11. The loop's own call chain (main.record_diagnostics)
+# ---------------------------------------------------------------------------
+
+import main as vision_main                                        # noqa: E402  (heavy import)
+
+
+class LoopStats:
+    """The subset of StreamStats the loop reads, so the events can be driven directly."""
+
+    def __init__(self, connected=True, reconnects=0, reason=""):
+        now = time.time()
+        self.connected = connected
+        self.reconnects = reconnects
+        self.last_reconnect_ok = True if reconnects else None
+        self.reconnect_failures = 0
+        self.last_disconnect_reason = reason
+        self.last_frame_at = now
+        self.first_frame_at = now
+        self.frames = 100
+        self.skipped = 0
+        self.decode_failures = 0
+        self.connect_attempts = 1
+        self.connected_since = now
+        self.last_reconnect_at = now
+        self.started_at = now - 10
+
+    def fps(self):
+        return 27.0
+
+
+def test_a_throttled_write_is_not_counted_as_a_write(tmp_path):
+    """write_state() deliberately skips most passes; a skip is not an attempt.
+
+    The defect: note_state_write() was called every iteration, so `attempts` grew with the
+    frame rate and `last_success_at` was refreshed by passes that wrote nothing.
+    """
+    diag = runtime_diag.RuntimeDiagnostics(str(tmp_path / "rt.json"))
+    stats = LoopStats()
+
+    for _ in range(20):                       # 20 passes, every one throttled
+        vision_main.record_diagnostics(diag, None, got_new_frame=True, stall=0.0,
+                                       wrote=None, publish_error="", stats=stats)
+    assert diag.state_write.ok is None, "nothing was attempted, so nothing is known"
+    assert diag.state_write.attempts == 0, "a skipped write must not count as an attempt"
+    assert diag.state_write.last_success_at == 0.0, "and must not refresh the success time"
+
+    # One pass that really wrote.
+    vision_main.record_diagnostics(diag, None, got_new_frame=True, stall=0.0,
+                                   wrote=(time.time(), "key"), publish_error="", stats=stats)
+    assert diag.state_write.ok is True
+    assert diag.state_write.attempts == 1
+    assert diag.state_write.last_success_at > 0
+
+    # And a pass that tried and failed.
+    vision_main.record_diagnostics(diag, None, got_new_frame=True, stall=0.0,
+                                   wrote=(time.time(), "key"), publish_error="disk full",
+                                   stats=stats)
+    assert diag.state_write.ok is False
+    assert diag.state_write.failures == 1
+    assert diag.state_write.attempts == 2
+
+
+def test_no_publish_event_is_emitted_for_a_throttled_pass(tmp_path):
+    """Silence must not become a recovery event either."""
+    log = events_module.EventLog(str(tmp_path / "events.json"))
+    stats = LoopStats()
+    # Establish "wrote and failed".
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0,
+                                   wrote=(time.time(), "k"), publish_error="disk full",
+                                   stats=stats)
+    assert log.last("publish") == "failed"
+
+    # Twenty throttled passes: no write, so no claim about publishing either way.
+    for _ in range(20):
+        vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0,
+                                       wrote=None, publish_error="", stats=stats)
+    assert log.last("publish") == "failed", "a skipped write must not fabricate a recovery"
+
+    # A real successful write is the recovery.
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0,
+                                   wrote=(time.time(), "k"), publish_error="", stats=stats)
+    assert log.last("publish") == "ok"
+
+
+def test_video_link_follows_the_live_connection_not_the_counter(tmp_path):
+    """`reconnects` is cumulative: one at boot used to mean "reconnecting" forever."""
+    log = events_module.EventLog(str(tmp_path / "events.json"))
+    # Connected, and the cumulative counter is non-zero.
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0, wrote=None,
+                                   publish_error="", stats=LoopStats(connected=True,
+                                                                     reconnects=3))
+    assert log.last("video_link") == "connected", \
+        "a past reconnect does not mean it is reconnecting now"
+
+    # The socket goes away.
+    vision_main.record_diagnostics(None, log, got_new_frame=False, stall=5.0, wrote=None,
+                                   publish_error="",
+                                   stats=LoopStats(connected=False, reconnects=3,
+                                                   reason="the stream ended"))
+    assert log.last("video_link") == "reconnecting"
+    transitions = log.events(10)
+    assert transitions[0]["from"] == "connected"
+    assert transitions[0]["reason"] == "the stream ended", "the reason is carried"
+
+    # And back.
+    vision_main.record_diagnostics(None, log, got_new_frame=True, stall=0.0, wrote=None,
+                                   publish_error="", stats=LoopStats(connected=True,
+                                                                     reconnects=4))
+    assert log.last("video_link") == "connected", "recovery is observed, not timed"
+    assert log.events(1)[0]["to"] == "connected"
+
+
+def test_a_connection_that_never_opened_is_not_reported_as_connected(tmp_path):
+    log = events_module.EventLog(str(tmp_path / "events.json"))
+    vision_main.record_diagnostics(None, log, got_new_frame=False, stall=0.0, wrote=None,
+                                   publish_error="",
+                                   stats=LoopStats(connected=False, reconnects=0,
+                                                   reason=""))
+    assert log.last("video_link") == "reconnecting"
+
+
+# ---------------------------------------------------------------------------
+# 12. The LED pipeline must establish "ok"
+# ---------------------------------------------------------------------------
+
+def _board_doc(pipeline):
+    document = json.loads(json.dumps(VALID_BOARD))
+    document["led"]["pipeline"] = pipeline
+    return document
+
+
+@pytest.mark.parametrize("pipeline,expected", [
+    ({"http": "ok", "json": "ok", "spots": "ok", "fresh": "ok"}, "ok"),
+    ({"http": "failed", "json": "not-reached", "spots": "not-reached", "fresh": "not-reached"},
+     "http"),
+    ({"http": "ok", "json": "failed", "spots": "not-reached", "fresh": "not-reached"}, "json"),
+    ({"http": "ok", "json": "ok", "spots": "failed", "fresh": "not-reached"}, "spots"),
+    ({"http": "ok", "json": "ok", "spots": "ok", "fresh": "failed"}, "fresh"),
+    # Not established: none of these may be reported as success.
+    ({"http": "not-reached", "json": "not-reached", "spots": "not-reached",
+      "fresh": "not-reached"}, "unknown"),
+    ({}, "unknown"),
+    ({"http": "ok", "json": "ok", "spots": "ok"}, "unknown"),
+    ({"http": "ok", "json": "ok", "spots": "ok", "fresh": "unknown"}, "unknown"),
+])
+def test_the_led_pipeline_reports_ok_only_when_it_is_established(pipeline, expected):
+    poller = diagnostics.BoardPoller("http://board")
+    observation = poller._observation("http://board", _board_doc(pipeline), "", "")
+    assert observation["led_fetch"] == expected
+
+
+def test_an_unestablished_pipeline_produces_no_led_event(tmp_path):
+    """The defect: the loop started at "ok" and a never-run pipeline fell through as ok."""
+    document = _board_doc({"http": "not-reached", "json": "not-reached",
+                           "spots": "not-reached", "fresh": "not-reached"})
+    board = FakeBoard()
+    board.body = json.dumps(document).encode()
+    try:
+        with console(tmp_path, board_host=board.url) as (_base, _out, server):
+            poller = server.diag_sources["board"]
+            recorder = server.diag_sources["recorder"]
+            assert wait_for(lambda: poller.peek()["certainty"] == "observed")
+            # Give the collector a few beats.
+            time.sleep(1.5)
+            sources = {e["source"] for e in recorder.events(50)}
+            led_events = [e for e in recorder.events(50) if e["source"] == "led_fetch"]
+    finally:
+        board.close()
+    assert "board_link" in sources
+    assert not led_events, f"an unestablished pipeline produced LED claims: {led_events}"
+
+
+# ---------------------------------------------------------------------------
+# 13. peek() and set_host() share the cache's lock
+# ---------------------------------------------------------------------------
+
+def test_peek_and_set_host_mutate_the_cache_under_the_same_lock():
+    """`peek()` used to read self.host before taking the lock, and host drops the cache."""
+    poller = diagnostics.BoardPoller("http://one", resolve=lambda: holder["host"])
+    holder = {"host": "http://one"}
+    held = {"resolver_saw_lock": None}
+
+    def resolver():
+        # The resolver is called from inside the host property; record whether the lock was
+        # already held at that moment.
+        held["resolver_saw_lock"] = poller._lock.locked()
+        return holder["host"]
+
+    poller._resolve = resolver
+    assert poller.peek()["certainty"] in ("unknown",)
+    assert held["resolver_saw_lock"] is True, "peek() resolved the address outside the lock"
+
+    # For the set_host half, drop the resolver: discovery is authoritative when configured,
+    # so it would immediately overwrite what set_host wrote (which is the intended order).
+    poller._resolve = None
+
+    # set_host must not be able to change the address while the lock is held elsewhere.
+    started = threading.Event()
+    finished = threading.Event()
+
+    def hold():
+        with poller._lock:
+            started.set()
+            finished.wait(5)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    changed = threading.Event()
+
+    def change():
+        poller.set_host("http://two")
+        changed.set()
+
+    changer = threading.Thread(target=change, daemon=True)
+    changer.start()
+    assert not changed.wait(0.2), "set_host() ran without waiting for the lock"
+    finished.set()
+    assert changed.wait(5), "set_host() then proceeded"
+    assert poller.host == "http://two"

@@ -991,6 +991,9 @@ def observe_board(server, observation: dict) -> None:
         written += recorder.note_many([("board_link", "reachable", "")])
 
         fetch = observation.get("led_fetch")
+        # "unknown" is not a state the board reported; it means the document did not
+        # establish one. Recording it would be inventing a transition, and a later real value
+        # would then look like a recovery from something that never happened.
         if fetch and fetch != "unknown":
             written += recorder.note_many([(
                 "led_fetch", fetch,

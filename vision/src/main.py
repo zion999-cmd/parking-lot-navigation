@@ -930,6 +930,62 @@ def write_state(args, results, spots, have_reference: bool, stall: float,
     return now, key
 
 
+def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
+                       wrote, publish_error: str, stats) -> None:
+    """Record this pass's facts. Called once per loop iteration, by the loop and by tests.
+
+    Two rules, both of which the first version broke:
+
+    * **A write that did not happen is not an attempt.** write_state() is throttled - it
+      deliberately skips most passes - and reporting every pass as a write attempt inflated
+      `attempts`, refreshed `last_success_at` on every frame and made a throttled period look
+      like continuous successful writing. `note_state_write` is called only when
+      write_state() actually wrote, so "never attempted" stays None and the counters mean
+      what they say.
+    * **The connection state is the connection, not the counter.** `reconnects` is
+      cumulative: one reconnect at boot made every later pass report "reconnecting". The
+      current state comes from the reader's socket lifecycle.
+    """
+    if diag is not None:
+        diag.note_iteration(got_new_frame)
+        if not got_new_frame:
+            diag.note_input_error(f"no new frame; re-analysing the cached one "
+                                  f"(no frames for {stall:.1f}s)")
+        else:
+            diag.note_input_error("" if stall <= STALE_AFTER_S
+                                  else f"no frames for {stall:.1f}s")
+        if wrote is not None:
+            diag.note_state_write(not publish_error, publish_error)
+        diag.publish(stats)
+
+    if event_log is None:
+        return
+
+    observations = []
+    if stall > STALE_AFTER_S:
+        observations.append(("video", "stalled", f"no frames for {stall:.1f}s"))
+    else:
+        observations.append(("video", "frames", ""))
+
+    # Only an actual write says anything about publishing. A throttled pass is silence, not
+    # a success, and silence must not be able to produce a recovery event.
+    if wrote is not None:
+        observations.append(("publish", "failed" if publish_error else "ok", publish_error))
+
+    if stats is not None:
+        connected = bool(getattr(stats, "connected", False))
+        if connected:
+            observations.append(("video_link", "connected", ""))
+        else:
+            reason = getattr(stats, "last_disconnect_reason", "") or "the stream is not open"
+            observations.append(("video_link", "reconnecting", reason))
+
+    for event in event_log.note_many(observations):
+        print(f"  event {event['source']}: {event['from']} -> {event['to']}"
+              f"{'  (' + event['reason'] + ')' if event['reason'] else ''}",
+              file=sys.stderr)
+
+
 def bay_pitch_of(spots: List[Spot]) -> Optional[float]:
     """A bay's shorter side: the natural scale for "is this shift close to one bay?"""
     widths = []
@@ -1533,41 +1589,17 @@ def main() -> int:
 
             # -- runtime diagnostics, on this pass's facts -----------------------
             #
-            # got_new_frame is what read() reported. A pass that re-used the previous picture
-            # is counted as a cached pass, and does NOT advance the analysis timestamp - the
-            # loop is spinning, not analysing, and saying otherwise is how a stalled camera
-            # looked healthy.
-            if diag is not None:
-                diag.note_iteration(got_new_frame)
-                if not got_new_frame:
-                    diag.note_input_error(f"no new frame; re-analysing the cached one "
-                                          f"(no frames for {stall:.1f}s)")
-                else:
-                    diag.note_input_error("" if stall <= STALE_AFTER_S
-                                          else f"no frames for {stall:.1f}s")
-                diag.note_state_write(not publish_failure[0], publish_failure[0])
-                diag.publish(cam.stats if cam is not None else None)
-            if event_log is not None:
-                # Transitions only; a healthy loop writes nothing here.
-                observations = []
-                if stall > STALE_AFTER_S:
-                    observations.append(("video", "stalled", f"no frames for {stall:.1f}s"))
-                else:
-                    observations.append(("video", "frames", ""))
-                if publish_failure[0]:
-                    observations.append(("publish", "failed", publish_failure[0]))
-                else:
-                    observations.append(("publish", "ok", ""))
-                if cam is not None:
-                    reconnects = getattr(cam.stats, "reconnects", 0)
-                    observations.append(("video_link",
-                                         "reconnecting" if reconnects else "connected",
-                                         f"{reconnects} reconnect(s)" if reconnects else ""))
-                for event in event_log.note_many(observations):
-                    print(f"  event {event['source']}: {event['from']} -> {event['to']}"
-                          f"{'  (' + event['reason'] + ')' if event['reason'] else ''}",
-                          file=sys.stderr)
-                event_log.flush()
+            # One call, so the loop and the tests drive exactly the same code. See
+            # record_diagnostics(): the two things it must not do are count a throttled write
+            # as an attempt, and call a cumulative counter "the current connection state".
+            record_diagnostics(
+                diag, event_log,
+                got_new_frame=got_new_frame,
+                stall=stall,
+                wrote=wrote,
+                publish_error=publish_failure[0],
+                stats=cam.stats if cam is not None else None,
+            )
 
             for sid, r in results.items():
                 sums[sid][0] += r.changed_ratio
