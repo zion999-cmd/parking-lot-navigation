@@ -92,6 +92,12 @@ DOC_ALLOW = (
 
 DOCS_PATH = "/docs/"
 
+# serve.py's own listening port, for the copy-pasteable examples on the console. The page cannot know
+# the port it was served from before main() parsed --port, and a placeholder in a command someone is
+# meant to paste is worse than a fixed default that is wrong only if they changed it.
+DEFAULT_PORT = 8010
+PUBLIC_BASE = "http://127.0.0.1:%d" % DEFAULT_PORT
+
 _DOC_NOTES = {
     "architecture.md": "整体架构：三路感知、数据流、模块边界",
     "known-issues.md": "<b>当前仍然存在的问题与未完成项</b> —— 排障先看这份",
@@ -114,6 +120,12 @@ PAGE_NOTES = {
     "overview.html": "三路总览：B1–B4 视觉 vs 地磁、RFID 标签、各源新鲜度",
 }
 
+# The three contracts are fixed system capability, not runtime artefacts: they are the interface the
+# whole thing is built on, and they exist whether or not anything has written them yet. Showing only
+# the ones that happen to be on disk made the console look emptier on a fresh clone than the system
+# is - and worse, would have quietly hidden a contract that stopped being produced. So all three are
+# always listed, each with whether the file is currently present. Presence is described as exactly
+# that and nothing more: a file existing says nothing about whether what is inside it is any good.
 CONTRACT_NOTES = {
     "parking_state.json": ("main.py", "导航页、灯带、总览页、route 规划",
                            "每个车位的 EMPTY/OCCUPIED/UNKNOWN + 车辆位姿 + 新鲜度；灯带读它"),
@@ -122,6 +134,46 @@ CONTRACT_NOTES = {
     "route.json": ("serve.py 的 /api/route", "导航页、灯带（黄灯指目标）",
                    "当前导航目标与路线节点；clear=1 时表示没有目标"),
 }
+
+CONTRACT_ORDER = ("parking_map.json", "parking_state.json", "route.json")
+
+# The PC-side HTTP API, described from Handler.do_GET. "只读" means the request changes nothing on
+# disk; "有副作用" means it does, even though it is a GET. Planning a route and clearing one both
+# write out/route.json, so neither may be reachable from an ordinary link - a crawler, a prefetch, a
+# mis-click or simply reloading the page would change the system's state. They are listed with their
+# effect and a copy-pasteable command, and nothing on this page links to them.
+PC_API = {
+    "/api/overview": ("GET", "只读",
+                      "视觉 + 地磁 + RFID 三路汇总 JSON，每个源带自己的新鲜度"),
+    "/api/route?spot=<id>": ("GET", "有副作用：写 out/route.json",
+                             "规划到某个车位，并把目标写进路线文档（灯带据此点黄灯）。"
+                             "被拒绝时返回拒绝码，不会覆盖已有目标"),
+    "/api/route?clear=1": ("GET", "有副作用：写 out/route.json",
+                           "清除导航目标。路线文档只能写不能删，所以结束导航必须显式清一次，"
+                           "否则黄灯会一直指着上一个目标"),
+    "/api/qr": ("GET", "只读", "当前导航地址的二维码模块矩阵，板子面板用"),
+    "/go": ("GET", "只读（302 跳转）", "短地址，跳到 /web/navigation.html。面板上的二维码用它"),
+    "/docs/<名字>": ("GET", "只读",
+                     "项目文档，按白名单逐个文件放行。名字必须与白名单完全一致，"
+                     "而且解析后的真实路径必须仍在 docs/ 内（防符号链接越界）"),
+}
+
+# Where each thing on the page comes from. The point is that the reader can tell how much weight a
+# line deserves: a directory listing is strong, a regex over C source is a hint, and "it worked when
+# we ran it" is neither of those two.
+DISCOVERY_KINDS = (
+    ("自动发现", "列目录得到",
+     "web/*.html、tools/ 下的脚本、docs/ 里实际存在的文件。文件在，它就在。"),
+    ("源码静态分析", "正则 + 名称匹配得到，**不是**可达性证明",
+     "固件注册了哪些 URI、start.sh 分派哪些子命令。能看出「源码里写了」，看不出「运行时真的响应」；"
+     "camera-diag 就是写了但没被调用、实测 404 的例子。"),
+    ("静态能力清单", "人工维护，用于无法从文件推断的东西",
+     "端口与协议、硬件引脚、每个接口和工具的用途说明、契约的生产者/消费者。"),
+    ("实际 HTTP 验证", "本轮人工跑过并记录结果，页面不重放",
+     "见 docs/p0014-field-investigation.md 与提交信息。打开本页不会去连板子。"),
+    ("实时运行状态", "本页不提供",
+     "谁在跑、状态文件是否新鲜，用 ./start.sh status。本页的端口表是静态清单，不是心跳。"),
+)
 
 # The board is found the same way the other tools find it: run/camera.txt first (written by
 # --source and by the camera watcher), then a last-resort default. The console prints which one it
@@ -346,8 +398,19 @@ def web_pages() -> list:
 
 
 def data_contracts() -> list:
-    """The documents the rest of the system reads out of out/, that are on disk right now."""
-    return [n for n in CONTRACT_NOTES if os.path.exists(os.path.join(OUT_DIR, n))]
+    """The three contracts, always, in a fixed order. Existence is reported, not used as a filter.
+
+    These are the system's interface, not artefacts of a run: a fresh clone with an empty out/ still
+    has all three contracts, it just has no files yet. Filtering by os.path.exists() made the console
+    thinner the less the system had been run, and would have silently dropped a contract that stopped
+    being produced - the one failure a capability list must not have.
+    """
+    return list(CONTRACT_ORDER)
+
+
+def contract_state(name: str) -> bool:
+    """Whether the file is on disk right now. Says nothing about whether it is any good."""
+    return os.path.exists(os.path.join(OUT_DIR, name))
 
 
 def available_docs() -> list:
@@ -356,13 +419,20 @@ def available_docs() -> list:
 
 
 def board_routes() -> list:
-    """URIs the firmware really registers, parsed from the C source.
+    """URIs the firmware registers, inferred from a regex over the C source.
 
-    Two kinds of registration exist in this tree. stream_server_start() calls
-    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &x)) unconditionally, which is what a live
-    board does. camera_diag.c has its own camera_diag_register() that nobody calls - and a live GET
-    returns 404 - so a route is only counted when its registering symbol is reachable from server
-    startup. Anything parsed but unreachable goes to the dead list instead of onto the page.
+    This is source analysis, not proof of what a running board answers. It is right often enough to
+    be worth doing and wrong often enough that the page says so: see DISCOVERY_KINDS.
+
+    The one distinction it does try to make is whether the registering function is called at all.
+    stream_server_start() calls ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &x))
+    unconditionally, and is itself called from boot. camera_diag.c has its own camera_diag_register()
+    that nothing calls - and a live GET returns 404 - so a registration whose function has no other
+    caller is marked "unreachable" and listed separately rather than advertised as an endpoint.
+
+    No call graph, no macro expansion beyond the handful of macros this file uses, no attempt to be a
+    C parser. Those are big enough to be their own project, and this tree does not need them: it needs
+    to notice when a route is added or removed, which a name match already does.
     """
     try:
         names = [f for f in os.listdir(FIRMWARE_MAIN) if f.endswith(".c")]
@@ -497,8 +567,9 @@ def _table(rows) -> str:
     return "\n".join(out)
 
 
-def render_index() -> str:
+def render_index(port: int = DEFAULT_PORT) -> str:
     """Build the console from what is actually here. Never from a list that can rot."""
+    base = "http://127.0.0.1:%d" % port
     board, board_source = board_address()
     routes = board_routes()
     live = [r for r in routes if r[2] == "reachable"]
@@ -521,7 +592,9 @@ def render_index() -> str:
 </style>
 <h1>停车场车位导航 · 系统控制台</h1>
 <div class="n">三路感知：视觉 + 地磁 + RFID　·　开发 / 调试 / 部署 / 现场排障的统一入口</div>
-<div class="n">这一页由实际存在的文件与服务生成，不是手写清单：新加的页面、接口、工具会自动出现。</div>
+<div class="n">本页混了四种强弱不同的来源：<b>列目录</b>得到的（可信）、<b>源码正则</b>得到的（是线索，'
+'不是运行证明）、<b>人工维护</b>的清单、以及<b>本轮人工跑过</b>的实测。第 11 节逐项说明，'
+'请按来源决定相信到什么程度。要不要看实时状态，用 <code>./start.sh status</code>，本页不做心跳。</div>
 """]
 
     # ---- 1 业务应用 ----
@@ -585,20 +658,53 @@ def render_index() -> str:
         ("TFT", "ST7789 240×240，GPIO19/20/21/38/45/47，显示状态和二维码"),
     )))
 
-    # ---- 4 系统数据契约 ----
-    parts.append("<h2>4 · 系统数据契约</h2>")
-    parts.append('<div class="n">这三个 JSON 是整个系统的接口。生产者写，其他所有东西读，谁都不解析日志。</div>')
+    # ---- 4 PC HTTP API ----
+    parts.append("<h2>4 · PC HTTP API（本机 :%d）</h2>" % port)
+    parts.append('<div class="n">这些是这台 PC 上 serve.py 自己提供的接口，分派逻辑见 '
+                 '<code>Handler.do_GET</code>。<b>只读</b>与<b>有副作用</b>分开标注：'
+                 '规划和清除导航都是 GET，但会写 <code>out/route.json</code>，'
+                 '所以本页<b>不给它们做链接</b>，只给可复制的命令。'
+                 '页面加载、预取、误点或刷新都不会改变系统状态。</div>')
+    rows = []
+    for path, (method, kind, note) in PC_API.items():
+        tag = ('<span class="tag act">有副作用</span>' if kind.startswith("有副作用")
+               else '<span class="tag ro">只读</span>')
+        rows.append((f"<code>{_esc(method)} {_esc(path)}</code>", tag, _esc(kind), note))
+    parts.append(_table(rows))
+    parts.append('<div class="n">用法（复制到终端）：<br>'
+                 '<code>curl -s %s/api/overview | head -c 400</code><br>'
+                 '<code>curl -s "%s/api/route?spot=B3"</code>　← 会写路线文档<br>'
+                 '<code>curl -s "%s/api/route?clear=1"</code>　← 会清掉目标<br>'
+                 '<code>curl -s "%s/api/qr"</code>　← 必须用局域网地址，见第 10 节'
+                 % (base, base, base, base))
+    parts.append('</div>')
+    parts.append('<div class="n"><code>/</code>（本页）、<code>/web/*</code>（静态页面）与 '
+                 '<code>/out/*</code>（契约文件）走同一个处理器的静态文件服务，'
+                 '根目录是 <code>vision/</code>，不在这里重复列出；它们的暴露范围见第 10 节。</div>')
+
+    # ---- 5 系统数据契约 ----
+    parts.append("<h2>5 · 系统数据契约</h2>")
+    parts.append('<div class="n">这三个 JSON 是整个系统的接口。生产者写，其他所有东西读，谁都不解析日志。'
+                 '它们是<b>固定的系统能力</b>，所以三个永远都在下面 —— 有没有文件是另一件事。</div>')
     rows = []
     for name in data_contracts():
         producer, consumers, what = CONTRACT_NOTES[name]
-        rows.append((f'<a href="/out/{_esc(name)}">/out/{_esc(name)}</a>',
-                     _esc(producer), _esc(consumers), what))
+        if contract_state(name):
+            present = '<span class="tag ro">已生成</span>'
+            label = f'<a href="/out/{_esc(name)}">/out/{_esc(name)}</a>'
+        else:
+            present = '<span class="tag act">未生成</span>'
+            label = f"<code>/out/{_esc(name)}</code>"
+        rows.append((label, present, _esc(producer), _esc(consumers), what))
     parts.append(_table(rows))
+    parts.append('<div class="n">"已生成"只说明<b>文件在磁盘上</b>，不说明里面的数据有效 —— '
+                 '状态是不是从画面得出的，要看 <code>spots[*].reason</code> 是否为空。'
+                 '文件不在也不影响本页：契约是能力，文件是产物。</div>')
     parts.append('<div class="n"><code>/out/main.pid</code> 是进程管理内部文件，用来防止两个 main.py '
                  '同时写状态，<b>不是业务数据契约</b>。</div>')
 
-    # ---- 5 诊断与测试工具 ----
-    parts.append("<h2>5 · 诊断与测试工具</h2>")
+    # ---- 6 诊断与测试工具 ----
+    parts.append("<h2>6 · 诊断与测试工具</h2>")
     parts.append('<div class="n w">⚠️ 下面每一条都<b>没有在本次任务中逐条执行</b>。'
                  '"需要硬件"一列是读代码判断的前置条件，不是验证结果。</div>')
     for group, tools in TOOL_GROUPS:
@@ -610,8 +716,8 @@ def render_index() -> str:
                          else '<span class="tag ro">离线可跑</span>'))
         parts.append(_table(rows))
 
-    # ---- 6 服务拓扑及端口 ----
-    parts.append("<h2>6 · 服务拓扑及端口</h2>")
+    # ---- 7 服务拓扑及端口 ----
+    parts.append("<h2>7 · 服务拓扑及端口</h2>")
     parts.append('<div class="n">这是<b>静态清单</b>，说明每个服务是什么、怎么起来。'
                  '要看谁现在真的在跑，用 <code>./start.sh status</code>，不要相信这一页。</div>')
     rows = []
@@ -622,23 +728,23 @@ def render_index() -> str:
     parts.append('<div class="n">UDP 9999 是<b>广播</b>，不是网页，浏览器打不开；'
                  '要排查它请在终端跑 <code>./start.sh logs beacon</code>。</div>')
 
-    # ---- 7 启停与运维命令 ----
-    parts.append("<h2>7 · 启停与运维命令</h2>")
+    # ---- 8 启停与运维命令 ----
+    parts.append("<h2>8 · 启停与运维命令</h2>")
     parts.append('<div class="n">子命令来自 <code>start.sh</code> 的实际分派（%s）。'
                  '不知道是什么就 <code>./start.sh --help</code>。</div>'
                  % ("、".join(start_commands()) if start_commands() else "未解析到"))
     parts.append(_table([(f"<code>{_esc(c)}</code>", n) for c, n in START_ROWS]))
 
-    # ---- 8 项目文档 ----
-    parts.append("<h2>8 · 项目文档</h2>")
+    # ---- 9 项目文档 ----
+    parts.append("<h2>9 · 项目文档</h2>")
     docs = available_docs()
     parts.append('<div class="n">只读访问，<b>白名单</b>：只有下面这些文件名可读，其他一律 404。'
                  '没有把 HTTP 根目录提到仓库根，其他仓库文件依旧不可访问。</div>')
     parts.append(_table([(f'<a href="{DOCS_PATH}{_esc(name)}">{DOCS_PATH}{_esc(name)}</a>',
                           _DOC_NOTES.get(name, "")) for name in docs]))
 
-    # ---- 9 安全与使用说明 ----
-    parts.append("<h2>9 · 安全与使用说明</h2>")
+    # ---- 10 安全与使用说明 ----
+    parts.append("<h2>10 · 安全与使用说明</h2>")
     parts.append(_table((
         ("<code>/api/qr</code> 返回 400", "用 <code>127.0.0.1</code> / <code>localhost</code> 访问时"
                                           "<b>属于预期行为</b>——那样生成的二维码手机扫不到。"
@@ -656,9 +762,22 @@ def render_index() -> str:
                         "本次只说明边界，<b>没有</b>修改监听地址、认证或静态文件策略"),
     )))
 
+    # ---- 11 能力发现机制 ----
+    parts.append("<h2>11 · 这一页的东西是怎么来的</h2>")
+    parts.append(_table([(f"<b>{name}</b>", how, note) for name, how, note in DISCOVERY_KINDS]))
+    parts.append('<div class="n w">⚠️ 第 3 节的固件接口来自<b>对 C 源码的正则匹配</b>，'
+                 '它能回答"源码里注册了哪些 URI"，<b>不能</b>证明板子运行时真的响应。'
+                 '本轮实测 <code>/api/camera-diag</code> 确实是 404，就是个反例。'
+                 '要确认某个接口活着，请对板子发一次请求。</div>')
+    parts.append('<div class="n">本页渲染时<b>不发起任何网络请求</b>：不 ping 板子、不拉状态、'
+                 '不跑 bench。它的输入只有磁盘上的文件、固件源码和 start.sh 的文本。'
+                 '所以它在地铁上、在没插相机的笔记本上、在 out/ 全空的冷启动环境里，'
+                 '都应该照样打得开。</div>')
+
     parts.append('<div class="n" style="margin-top:28px;border-top:1px solid #232833;padding-top:10px">'
                  '能力清单与页面的一致性由 <code>vision/tests/test_console.py</code> 检查：'
-                 '新增页面、固件接口、工具或文档而没进本页时，测试会失败。</div>')
+                 '新增页面、PC 接口、固件接口、工具或文档而没进本页时，测试会失败；'
+                 '清单里写了不存在的东西也会失败。</div>')
     return "\n".join(parts)
 
 
@@ -813,18 +932,28 @@ class Handler(SimpleHTTPRequestHandler):
         DOC_ALLOW cannot resolve to anything, which is a stronger guarantee than trying to sanitise
         the input. Measured: /docs/../vision/config/parking_spots.json, /docs/../../etc/passwd and
         /docs/%2e%2e%2fREADME.md all get 404.
+
+        The allowlist answers "may this name be requested"; it says nothing about what the name
+        resolves to. A symlink at docs/known-issues.md pointing at ../../.ssh/id_rsa is an allowlisted
+        name, and checking the *parent* directory - which is what this used to do - passes it happily,
+        because the parent of the link is still docs/. So the check is on the resolved *file*:
+        os.path.realpath(full) must be inside the real docs directory. Tested with a symlink that
+        escapes, in an isolated temporary tree.
         """
         name = path[len(DOCS_PATH):]
         if name not in DOC_ALLOW or not name.endswith(".md"):
             return self._json(404, {"error": "no such document",
                                     "hint": f"GET / 列出所有可用文档；只有白名单里的文件名可读"})
         full = os.path.join(DOCS_DIR, name)
-        # Belt and braces: the name is already an allowlist member, and this rejects anything that
-        # somehow resolves outside the docs directory anyway.
-        if os.path.realpath(os.path.dirname(full)) != os.path.realpath(DOCS_DIR):
+        root = os.path.realpath(DOCS_DIR)
+        real = os.path.realpath(full)                 # follows symlinks, the whole point
+        if os.path.dirname(real) != root:
+            # Either a symlink out of the directory, or a path that resolves somewhere else
+            # entirely. Both are refused, and the two are not distinguished in the response: a
+            # difference in the answer is a hint about the filesystem.
             return self._json(404, {"error": "no such document"})
         try:
-            with open(full, "rb") as handle:
+            with open(real, "rb") as handle:
                 body = handle.read()
         except OSError:
             return self._json(404, {"error": "document is allowlisted but missing on disk",

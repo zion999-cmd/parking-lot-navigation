@@ -126,6 +126,84 @@ def test_docs_allowlist_covers_every_document():
 
 
 # ---------------------------------------------------------------------------
+# the PC-side API: every branch of Handler.do_GET is on the page
+# ---------------------------------------------------------------------------
+
+def _do_get_paths() -> set:
+    """Resolve the constants compared against in Handler.do_GET, by reading the source.
+
+    This is the check the review asked for: the page's PC API table must cover what the handler
+    actually dispatches, so an endpoint added to serve.py cannot stay invisible.
+    """
+    import inspect
+    source = inspect.getsource(serve.Handler.do_GET)
+    constants = {
+        "GO_PATH": serve.GO_PATH,
+        "QR_PATH": serve.QR_PATH,
+        "OVERVIEW_PATH": serve.OVERVIEW_PATH,
+        "API_PATH": serve.API_PATH,
+        "DOCS_PATH": serve.DOCS_PATH,
+    }
+    found = set()
+    for token in re.findall(r"parsed\.path\s*(?:==|!=|\.startswith\()\s*([A-Z_]+)", source):
+        if token in constants:
+            found.add(constants[token])
+    assert found, "没能从 do_GET 解出任何路径"
+    return found
+
+
+def _api_prefix(key: str) -> str:
+    """The dispatch path a documented API key belongs to.
+
+    "/api/route?spot=<id>" dispatches as API_PATH; "/docs/<名字>" dispatches as DOCS_PATH. Strip the
+    query for the first, the placeholder for the second, so the comparison is between paths.
+    """
+    return re.sub(r"<[^>]*>", "", key.split("?")[0])
+
+
+def test_every_pc_api_branch_is_documented():
+    dispatched = _do_get_paths()
+    documented = {_api_prefix(path) for path in serve.PC_API}
+    # "/" and the static-file fallthrough are described in prose; the constants are the API surface.
+    assert dispatched <= documented, (
+        f"do_GET 分派了但控制台没写: {sorted(dispatched - documented)}")
+
+
+def test_pc_api_has_no_stale_entries():
+    dispatched = _do_get_paths()
+    documented = {_api_prefix(path) for path in serve.PC_API}
+    assert documented <= dispatched, (
+        f"控制台写了但 do_GET 不分派: {sorted(documented - dispatched)}")
+
+
+def test_both_route_forms_are_documented_and_marked_side_effecting():
+    assert "/api/route?spot=<id>" in serve.PC_API
+    assert "/api/route?clear=1" in serve.PC_API
+    for key in ("/api/route?spot=<id>", "/api/route?clear=1"):
+        method, kind, _note = serve.PC_API[key]
+        assert method == "GET", "方法不得改动：契约就是 GET"
+        assert "副作用" in kind, f"{key} 会写 route.json，必须标注副作用"
+
+
+def test_side_effecting_endpoints_are_not_links():
+    """A GET that changes state must not be reachable by a click, a prefetch or a reload."""
+    html = page()
+    for key, (method, kind, _note) in serve.PC_API.items():
+        if "副作用" not in kind:
+            continue
+        path = key.split("?")[0]
+        for pattern in (r'href="[^"]*%s', r'src="[^"]*%s', r'action="[^"]*%s'):
+            assert not re.search(pattern % re.escape(path), html), \
+                f"{method} {key} 有副作用，不允许做成链接"
+
+
+def test_read_only_endpoints_are_described_as_read_only():
+    for key in ("/api/overview", "/api/qr", "/go"):
+        _method, kind, _note = serve.PC_API[key]
+        assert kind.startswith("只读"), key
+
+
+# ---------------------------------------------------------------------------
 # nothing that exists is missing from the page
 # ---------------------------------------------------------------------------
 
@@ -135,11 +213,35 @@ def test_every_page_is_linked():
         assert f"/web/{name}" in html, f"页面 {name} 没出现在控制台上"
 
 
-def test_every_data_contract_is_linked():
+def test_the_three_contracts_are_always_listed():
+    """Fixed system capability, not runtime artefacts: an empty out/ must not empty this section.
+
+    Discovered the hard way - filtering by os.path.exists() meant a fresh clone showed no contracts
+    at all, and a contract that stopped being produced would have quietly disappeared instead of
+    showing up as missing.
+    """
+    assert serve.data_contracts() == ["parking_map.json", "parking_state.json", "route.json"]
     html = page()
-    for name in serve.data_contracts():
+    for name in serve.CONTRACT_ORDER:
         assert f"/out/{name}" in html, f"数据契约 {name} 没出现在控制台上"
-    assert serve.data_contracts(), "out/ 里应该有契约文件"
+
+
+def test_contract_presence_is_reported_but_not_used_as_a_filter(tmp_path, monkeypatch):
+    """With nothing in out/, all three are still listed and each says it is not generated."""
+    monkeypatch.setattr(serve, "OUT_DIR", str(tmp_path))
+    assert serve.data_contracts() == list(serve.CONTRACT_ORDER)
+    assert serve.contract_state("parking_state.json") is False
+    html = serve.render_index()
+    for name in serve.CONTRACT_ORDER:
+        assert f"/out/{name}" in html, name
+    assert html.count(">未生成<") >= 3, "三个契约都应标成未生成"
+    assert html.count(">已生成<") == 0, "空目录里不该有「已生成」标签"
+
+    # And with the files present, they say so.
+    for name in serve.CONTRACT_ORDER:
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    html = serve.render_index()
+    assert html.count(">已生成<") >= 3
 
 
 def test_every_live_firmware_uri_is_listed_with_its_method():
@@ -299,6 +401,78 @@ def test_no_tool_is_described_as_verified():
 
 
 # ---------------------------------------------------------------------------
+# how each line was obtained, and how much it is worth
+# ---------------------------------------------------------------------------
+
+def test_the_five_discovery_kinds_are_distinguished():
+    """A directory listing, a regex over C, a hand-written table and a live HTTP check are not the
+    same kind of evidence, and the page must not present them as if they were."""
+    names = [name for name, _how, _note in serve.DISCOVERY_KINDS]
+    assert names == ["自动发现", "源码静态分析", "静态能力清单", "实际 HTTP 验证", "实时运行状态"]
+    html = page()
+    for name in names:
+        assert name in html, f"第 11 节缺少来源说明: {name}"
+
+
+def test_firmware_routes_are_not_claimed_as_runtime_proof():
+    html = page()
+    # The page must say, in so many words, that the firmware section is source analysis.
+    assert "正则" in html
+    assert "不能" in html and "证明" in html, "必须说明源码分析不等于运行时可达性证明"
+    # And it must point at the counter-example it measured.
+    assert "/api/camera-diag" in html
+    assert "404" in html
+
+
+def test_console_does_not_claim_live_status():
+    html = page()
+    assert "不做心跳" in html or "不是心跳" in html
+    assert "./start.sh status" in html
+
+
+# ---------------------------------------------------------------------------
+# cold start: no out/, nothing produced yet
+# ---------------------------------------------------------------------------
+
+def test_cold_start_console_serves_and_lists_the_contracts(tmp_path, monkeypatch):
+    """A fresh clone has no out/. The console must still open, and still list all three contracts.
+
+    Served with an explicitly empty root, so the static file server has nothing to give either: this
+    is the closest thing to "git clone, run serve.py, open the page".
+    """
+    empty = tmp_path / "out"
+    empty.mkdir()
+    (tmp_path / "web").mkdir()
+    monkeypatch.setattr(serve, "OUT_DIR", str(empty))
+    server = serve.serve(0, root=str(tmp_path),
+                         map_path=str(empty / "parking_map.json"),
+                         state_path=str(empty / "parking_state.json"),
+                         route_path=str(empty / "route.json"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        status, body = fetch(f"{base}/")
+        assert status == 200
+        html = body.decode("utf-8")
+        for name in serve.CONTRACT_ORDER:
+            assert f"/out/{name}" in html, f"冷启动时契约 {name} 消失了"
+        assert html.count(">未生成<") >= 3
+        assert html.count(">已生成<") == 0
+        # The contract files genuinely are not there; the console says so rather than pretending.
+        for name in serve.CONTRACT_ORDER:
+            status, _b = fetch(f"{base}/out/{name}")
+            assert status == 404, f"{name} 在冷启动时不该存在"
+        # And the docs route still works with no runtime data at all.
+        status, _b = fetch(f"{base}/docs/known-issues.md")
+        assert status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
 # /docs/<name>: exactly the allowlist, nothing else
 # ---------------------------------------------------------------------------
 
@@ -336,6 +510,70 @@ def test_traversal_and_non_allowlisted_names_are_refused():
             status, body = fetch(f"{base}{attempt}")
             assert status == 404, f"{attempt} 应该被拒绝，实际 {status}"
             assert b"parking_spots" not in body and b"# " not in body, attempt
+
+
+@contextmanager
+def server_with_docs(tmp_root, allow):
+    """A console whose docs directory and allowlist are the ones given, in a throwaway tree."""
+    docs = os.path.join(tmp_root, "docs")
+    os.makedirs(docs, exist_ok=True)
+    saved = (serve.DOCS_DIR, serve.DOC_ALLOW)
+    serve.DOCS_DIR, serve.DOC_ALLOW = docs, tuple(allow)
+    try:
+        with console_server() as base:
+            yield base, docs
+    finally:
+        serve.DOCS_DIR, serve.DOC_ALLOW = saved
+
+
+def test_a_symlink_that_escapes_docs_is_refused(tmp_path):
+    """The allowlist says a name may be requested; it says nothing about what the name resolves to.
+
+    An earlier version checked realpath of the *parent* directory, which is docs/ for a symlink and
+    therefore passes. Checking the resolved *file* is what closes it. Isolated tree: this does not
+    touch the project's real documents.
+    """
+    secret = tmp_path / "outside" / "secret.md"
+    secret.parent.mkdir()
+    secret.write_text("# SECRET\nthis must not be served\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "known-issues.md").write_text("# 正常的\n", encoding="utf-8")
+    os.symlink(secret, tmp_path / "docs" / "escaped.md")
+    os.symlink(secret.parent, tmp_path / "docs" / "linkdir")
+
+    with server_with_docs(str(tmp_path), ["known-issues.md", "escaped.md", "linkdir"]) as (base, _docs):
+        status, body = fetch(f"{base}/docs/known-issues.md")
+        assert status == 200, "正常文档必须仍然能读"
+        assert b"SECRET" not in body
+
+        status, body = fetch(f"{base}/docs/escaped.md")
+        assert status == 404, "指向 docs/ 之外的符号链接必须被拒绝"
+        assert b"SECRET" not in body, "越界内容泄漏了"
+
+        # A symlinked *directory* plus an allowlisted-looking name must not work either.
+        status, body = fetch(f"{base}/docs/linkdir/secret.md")
+        assert status == 404
+        assert b"SECRET" not in body
+
+
+def test_a_symlink_inside_docs_is_still_allowed(tmp_path):
+    """Refusing every symlink would be the wrong fix: one that stays inside docs/ is fine."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "real.md").write_text("# 真实内容\n", encoding="utf-8")
+    os.symlink(tmp_path / "docs" / "real.md", tmp_path / "docs" / "alias.md")
+
+    with server_with_docs(str(tmp_path), ["alias.md"]) as (base, _docs):
+        status, body = fetch(f"{base}/docs/alias.md")
+        assert status == 200
+        assert "真实内容" in body.decode("utf-8")
+
+
+def test_a_dangling_symlink_is_refused_not_treated_as_missing_file(tmp_path):
+    (tmp_path / "docs").mkdir()
+    os.symlink(tmp_path / "nope.md", tmp_path / "docs" / "gone.md")
+    with server_with_docs(str(tmp_path), ["gone.md"]) as (base, _docs):
+        status, _body = fetch(f"{base}/docs/gone.md")
+        assert status == 404
 
 
 def test_repository_files_outside_docs_are_still_unreachable():
