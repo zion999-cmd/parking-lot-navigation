@@ -91,6 +91,7 @@ DOC_ALLOW = (
     "benchmark-plan-2026-10-20.md",
     "p0014-field-investigation.md",
     "diagnostics.md",
+    "p0016-address-audit.md",
 )
 
 DOCS_PATH = "/docs/"
@@ -112,6 +113,8 @@ _DOC_NOTES = {
     "qr-dynamic.md": "二维码动态内容：内容随本机地址变化",
     "audit-2026-10-20.md": "2026-10-20 审计记录",
     "benchmark-plan-2026-10-20.md": "2026-10-20 基准计划",
+    "p0016-address-audit.md": ("P0016 地址管理审计：网络拓扑、地址来源与消费者矩阵、"
+                               "生命周期、网络变化场景、已确认问题与最小改动建议（未实施）"),
     "diagnostics.md": ("P0015 运行诊断：三个契约、五类来源、三条硬规则、请求预算、"
                        "故障注入 S1–S10 与性能对比"),
     "p0014-field-investigation.md": ("P0014 现场异常调查：为什么「板子不可达」与「状态文件在更新」可以同时成立"
