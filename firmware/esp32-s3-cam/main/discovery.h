@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,26 @@ void discovery_url(const char *template_url, char *out, size_t size);
  * once, and a shared static buffer would be overwritten mid-read.
  */
 void discovery_host(char *out, size_t size);
+
+/*
+ * What the device actually heard - not what the PC sent.
+ *
+ * The PC side cannot answer this question and keeps being tempted to: tools/beacon.py
+ * reports "N beacons sent", which says nothing about reception, and on a network that
+ * filters broadcast the two numbers can differ by everything. These are the device's own
+ * counts, on the device's own clock (monotonic since boot, never compared with the PC's).
+ *
+ * Read-only.
+ */
+typedef struct {
+    unsigned count;              /* packets accepted since boot */
+    int64_t last_age_ms;         /* -1 = never heard one */
+    int64_t last_changed_age_ms; /* age of the last host change, -1 = never changed */
+    char last_from[64];          /* source address of the most recent packet, "" = none */
+    bool live;                   /* the last one is recent enough to be in use */
+} discovery_diag_t;
+
+void discovery_diag(discovery_diag_t *out);
 
 #ifdef __cplusplus
 }

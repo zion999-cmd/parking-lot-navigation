@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -50,6 +52,35 @@ bool led_start(void);
 
 /** Short status for the diagnostics line: "ok" / "stale" / "off" / "disabled". */
 const char *led_status(void);
+
+/*
+ * The strip's runtime state, for /api/diag.
+ *
+ * led_status() answers one question - is the last poll healthy - and that turned out not
+ * to be enough to diagnose anything: "the strip is black" has several causes that all
+ * look like "not ok" from outside, and one of them (every bay UNKNOWN) leaves the status
+ * as "ok" because nothing is wrong with the fetch. So the counters behind the judgement
+ * are exposed, including which stage failed and what the colours would have been.
+ *
+ * Read-only: copies counters. It does not fetch anything and does not touch RMT.
+ */
+typedef struct {
+    const char *status;          /* led_status(), the existing one */
+    const char *fetch;           /* ok / http / json / spots / stale / no-data / disabled */
+    int http_code;               /* last HTTP status, 0 if the request never got one */
+    int64_t last_attempt_ms;     /* age of the last fetch attempt, -1 = never */
+    int64_t last_fetch_ok_ms;    /* age of the last successful fetch, -1 = never */
+    int64_t last_parse_ok_ms;    /* age of the last successful parse, -1 = never */
+    int64_t document_ts;         /* the timestamp the document itself carried, -1 = none */
+    int64_t document_age_ms;     /* board clock now - that timestamp, -1 = unknown */
+    char url[192];               /* the URL actually being polled (the discovered one when live) */
+    const char *mode;            /* business / dark-unknown / dark-stale / dark-disabled */
+    const char *blank_reason;    /* "" when the output is not dark */
+    int bays_known, bays_empty, bays_occupied, bays_other;
+    int transmit_ok;             /* last RMT transmit returned ESP_OK */
+} led_diag_t;
+
+void led_diag(led_diag_t *out);
 
 #ifdef __cplusplus
 }

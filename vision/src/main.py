@@ -53,6 +53,8 @@ import vehicle                                                 # noqa: E402
 from road_network import RoadNetwork                            # noqa: E402
 from alignment import Aligner                                    # noqa: E402
 from calibration import CalibrationApp                           # noqa: E402
+import events as events_module                              # noqa: E402
+import runtime_diag                                          # noqa: E402
 from camera import CameraError, open_camera                      # noqa: E402
 from detector import DetectorParams                              # noqa: E402
 from occupancy import (EMPTY, OCCUPIED, OccupancyDetector,        # noqa: E402
@@ -862,6 +864,11 @@ def state_key(document: dict) -> str:
     return json.dumps(canon(document), sort_keys=True)
 
 
+# write_state() has several call sites; carrying the last failure out through a module-level
+# single-slot keeps its signature - and therefore every caller - unchanged.
+publish_failure = [""]
+
+
 def write_state(args, results, spots, have_reference: bool, stall: float,
                   last_written: float, vehicle_doc: Optional[dict] = None,
                   last_key: Optional[str] = None, frame=None
@@ -917,6 +924,9 @@ def write_state(args, results, spots, have_reference: bool, stall: float,
         contract.write_json(path, document)
     except OSError as exc:
         print(f"  could not write {path}: {exc}", file=sys.stderr)
+        publish_failure[0] = str(exc)
+        return now, key
+    publish_failure[0] = ""
     return now, key
 
 
@@ -1116,6 +1126,18 @@ def main() -> int:
                     help="write the live half of the P0002 contract here: every bay's "
                          "state, plus the vehicle when it can be localised (default "
                          "out/parking_state.json)")
+    ap.add_argument("--runtime-out", metavar="JSON",
+                    default=os.path.join(ROOT, "out", "runtime_diag.json"),
+                    help="write this process's runtime facts here (video input, analysis rate, "
+                         "publish health). Separate from the P0002 contract on purpose: no "
+                         "existing reader of parking_state.json is affected (default "
+                         "out/runtime_diag.json)")
+    ap.add_argument("--events-out", metavar="JSON",
+                    default=os.path.join(ROOT, "out", "events.json"),
+                    help="bounded log of state transitions (default out/events.json)")
+    ap.add_argument("--no-diagnostics", action="store_true",
+                    help="do not write the runtime/event documents; the state document and the "
+                         "bay detection are unaffected")
     ap.add_argument("--hero-min-confidence", type=float, default=HERO_MIN_CONFIDENCE,
                         help="below this the tracked car is reported not visible instead of publishing a "
                              "guessed position (default %s)" % HERO_MIN_CONFIDENCE)
@@ -1320,6 +1342,20 @@ def main() -> int:
         csv_w.writerow(["t_seconds", "spot_id", "changed_ratio", "state",
                         "align_ok", "align_dx", "align_dy", "align_corr"])
 
+    # Runtime diagnostics. Off with --no-diagnostics so a measurement run can be made
+    # without them, which is how the "does this cost anything" question gets answered.
+    diag = None
+    event_log = None
+    if not args.no_diagnostics:
+        diag = runtime_diag.RuntimeDiagnostics(
+            args.runtime_out,
+            source_configured=args.source,
+            source_effective=getattr(cam, "url", args.source) if cam is not None else args.source,
+            backend=cam.name if cam is not None else "still")
+        event_log = events_module.EventLog(args.events_out)
+        print(f"  runtime diagnostics -> {args.runtime_out}")
+        print(f"  event log           -> {args.events_out}")
+
     threshold = params.changed_ratio_threshold
     show_inner = True
     show_diff = True
@@ -1486,6 +1522,35 @@ def main() -> int:
                                 state_written[1], frame=frame)
             if wrote is not None:
                 state_written[0], state_written[1] = wrote
+
+            # -- runtime diagnostics, on this frame's facts ----------------------
+            if diag is not None:
+                diag.note_analysis(elapsed + started)
+                diag.note_input_error("" if stall <= STALE_AFTER_S
+                                      else f"no frames for {stall:.1f}s")
+                diag.note_state_write(not publish_failure[0], publish_failure[0])
+                diag.publish(cam.stats if cam is not None else None)
+            if event_log is not None:
+                # Transitions only; a healthy loop writes nothing here.
+                observations = []
+                if stall > STALE_AFTER_S:
+                    observations.append(("video", "stalled", f"no frames for {stall:.1f}s"))
+                else:
+                    observations.append(("video", "frames", ""))
+                if publish_failure[0]:
+                    observations.append(("publish", "failed", publish_failure[0]))
+                else:
+                    observations.append(("publish", "ok", ""))
+                if cam is not None:
+                    reconnects = getattr(cam.stats, "reconnects", 0)
+                    observations.append(("video_link",
+                                         "reconnecting" if reconnects else "connected",
+                                         f"{reconnects} reconnect(s)" if reconnects else ""))
+                for event in event_log.note_many(observations):
+                    print(f"  event {event['source']}: {event['from']} -> {event['to']}"
+                          f"{'  (' + event['reason'] + ')' if event['reason'] else ''}",
+                          file=sys.stderr)
+                event_log.flush()
 
             for sid, r in results.items():
                 sums[sid][0] += r.changed_ratio

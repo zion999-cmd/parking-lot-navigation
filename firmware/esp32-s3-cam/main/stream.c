@@ -1,4 +1,7 @@
 #include "stream.h"
+
+#include "camera_diag.h"
+#include "diag_http.h"
 #include "mag.h"
 #include "rfid.h"
 
@@ -841,6 +844,21 @@ httpd_uri_t index_uri = {
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &mag_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &rfid_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &qr_uri));
+
+    /*
+     * camera_diag_register() existed, was declared in its header, and was called from
+     * nowhere - so GET /api/camera-diag answered 404 on every board ever shipped with it.
+     * Found by a documentation audit, which is a bad way to find a dead endpoint.
+     *
+     * Not fatal if it fails: the vsync tap is a diagnostic, and a board that cannot report
+     * its vsync edges still streams video. Same rule as the panel and the strip.
+     */
+    if (camera_diag_register(s_server) != ESP_OK) {
+        ESP_LOGW(TAG, "camera diagnostics not registered; /api/camera-diag will 404");
+    }
+
+    /* The aggregate: one read-only request that answers most of "why is it not working". */
+    diag_register(s_server);
 
     ESP_LOGI(TAG, "Stream server started");
     ESP_LOGI(TAG, "Stream server listening on port 80");

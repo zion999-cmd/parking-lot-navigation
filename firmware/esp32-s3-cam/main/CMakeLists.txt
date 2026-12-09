@@ -45,6 +45,8 @@ idf_component_register(
         "main.c"
         "camera.c"
         "camera_diag.c"
+        "diag.c"
+        "diag_json.c"
         "stream.c"
         "ota.c"
         "led.c"

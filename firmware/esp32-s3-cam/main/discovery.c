@@ -39,6 +39,18 @@ static const char MAGIC[] = "PARKINGLOT/1";
 
 static char s_host[64];
 static int64_t s_seen_us;                 /* 0 = never heard a beacon */
+
+/*
+ * Reception, counted here because nowhere else can.
+ *
+ * tools/beacon.py reports "N beacons sent" and has no way to know whether any of them
+ * arrived; on a network that filters broadcast - a phone hotspot, a guest VLAN - the two
+ * numbers differ by everything and the PC side looks healthy while the board hears
+ * nothing. These counters are the board's own, and a zero is a real, sayable answer.
+ */
+static uint32_t s_beacon_count;
+static int64_t s_host_changed_us;         /* 0 = the host has never changed */
+static char s_last_from[64];              /* source address of the most recent packet */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile bool s_logged_fallback;
@@ -90,7 +102,12 @@ static void note_beacon(const char *from_ip, const char *payload, int len)
     portENTER_CRITICAL(&s_lock);
     changed = strcmp(s_host, from_ip) != 0;
     snprintf(s_host, sizeof(s_host), "%s", from_ip);
+    snprintf(s_last_from, sizeof(s_last_from), "%s", from_ip);
     s_seen_us = esp_timer_get_time();
+    s_beacon_count++;
+    if (changed) {
+        s_host_changed_us = s_seen_us;
+    }
     portEXIT_CRITICAL(&s_lock);
 
     if (changed) {
@@ -170,4 +187,32 @@ bool discovery_start(void)
         return false;
     }
     return true;
+}
+
+void discovery_diag(discovery_diag_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->last_age_ms = -1;
+    out->last_changed_age_ms = -1;
+
+    portENTER_CRITICAL(&s_lock);
+    unsigned count = s_beacon_count;
+    int64_t seen = s_seen_us;
+    int64_t changed = s_host_changed_us;
+    snprintf(out->last_from, sizeof(out->last_from), "%s", s_last_from);
+    portEXIT_CRITICAL(&s_lock);
+
+    int64_t now = esp_timer_get_time();
+    out->count = count;
+    if (seen > 0) {
+        out->last_age_ms = (now - seen) / 1000;
+    }
+    if (changed > 0) {
+        out->last_changed_age_ms = (now - changed) / 1000;
+    }
+    /* Same rule discovery_host() uses, so the two cannot disagree about what is "live". */
+    out->live = seen != 0 && (now - seen) / 1000 <= DISCOVERY_STALE_MS;
 }

@@ -101,12 +101,27 @@ def test_bench_and_ota_are_parsed_as_post():
     assert methods.get("/api/mag") == "GET"
 
 
-def test_camera_diag_is_marked_unreachable():
-    """camera_diag_register() has no caller; a live GET returns 404. It must not be advertised."""
+def test_camera_diag_is_now_actually_registered():
+    """P0015 wired up camera_diag_register(); before that it had no caller and answered 404.
+
+    This test used to assert the opposite. It is inverted rather than deleted because the fact
+    it guards - "is this endpoint reachable" - is still the thing worth knowing, and the
+    reachability inference is still only source analysis: the board was offline when this was
+    written, so the 200 is not asserted here, only the registration.
+    """
     state = {uri: s for uri, _m, s in serve.board_routes()}
-    assert state.get("/api/camera-diag") == "unreachable", \
-        "camera_diag 只有在被调用时才有效，现在没有调用点"
-    assert "/api/camera-diag" not in [u for u, _m, s in serve.board_routes() if s == "reachable"]
+    assert state.get("/api/camera-diag") == "reachable", \
+        "camera_diag_register() 现在由 stream_server_start() 调用"
+    assert not serve.BOARD_ROUTE_DEAD, "没有已知的死接口"
+
+
+def test_the_diag_endpoints_are_documented():
+    live = {uri: method for uri, method, state in serve.board_routes() if state == "reachable"}
+    for uri in ("/api/diag", "/api/camera-diag"):
+        assert uri in live, uri
+        assert uri in serve.BOARD_ROUTE_NOTES, f"{uri} 没有说明"
+        assert live[uri] == "GET"
+        assert serve.BOARD_ROUTE_NOTES[uri][1] == "只读", f"{uri} 必须标为只读"
 
 
 def test_start_subcommands_are_discovered():
@@ -129,25 +144,42 @@ def test_docs_allowlist_covers_every_document():
 # the PC-side API: every branch of Handler.do_GET is on the page
 # ---------------------------------------------------------------------------
 
+def _path_constants() -> dict:
+    """Every `NAME_PATH = "/..."` in serve.py, resolved from the module's own source.
+
+    The first version of this check carried a hand-written dict of five constants, which meant a
+    sixth path added to the handler was silently invisible to the completeness test - the check
+    passed by not looking. Now the constants are discovered from the source, so a new one is
+    either resolved here or fails the test loudly.
+    """
+    import inspect
+    source = inspect.getsource(serve)
+    found = dict(re.findall(r'^(\w+_PATH)\s*=\s*"([^"]+)"\s*$', source, re.M))
+    # Constants built with os.path.join (file paths, not URL paths) are not dispatch keys.
+    assert found, "没有从 serve.py 解析到任何 *_PATH 常量"
+    return found
+
+
 def _do_get_paths() -> set:
-    """Resolve the constants compared against in Handler.do_GET, by reading the source.
+    """The dispatch paths Handler.do_GET actually compares against.
 
     This is the check the review asked for: the page's PC API table must cover what the handler
-    actually dispatches, so an endpoint added to serve.py cannot stay invisible.
+    dispatches, so an endpoint added to serve.py cannot stay invisible.
     """
     import inspect
     source = inspect.getsource(serve.Handler.do_GET)
-    constants = {
-        "GO_PATH": serve.GO_PATH,
-        "QR_PATH": serve.QR_PATH,
-        "OVERVIEW_PATH": serve.OVERVIEW_PATH,
-        "API_PATH": serve.API_PATH,
-        "DOCS_PATH": serve.DOCS_PATH,
-    }
+    constants = _path_constants()
     found = set()
-    for token in re.findall(r"parsed\.path\s*(?:==|!=|\.startswith\()\s*([A-Z_]+)", source):
+    unresolved = set()
+    for token in re.findall(r"parsed\.path\s*(?:==|!=|\.startswith\()\s*([A-Za-z_][A-Za-z0-9_]*)",
+                            source):
         if token in constants:
             found.add(constants[token])
+        elif token.startswith(("GO_", "QR_", "OVERVIEW_", "API_", "DOCS_", "DIAG_")):
+            unresolved.add(token)
+    assert not unresolved, (
+        f"do_GET 用了这些常量但没有解析到它们的值: {sorted(unresolved)} —— "
+        "补上 _path_constants 的解析规则，否则完整性检查会静默漏掉这个分支")
     assert found, "没能从 do_GET 解出任何路径"
     return found
 

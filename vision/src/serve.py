@@ -43,6 +43,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import contract
+import diagnostics
+import events as events_module
 import nav_lifecycle                                            # noqa: E402
 import overview                                                 # noqa: E402
 import mag_baseline                                             # noqa: E402
@@ -88,6 +90,7 @@ DOC_ALLOW = (
     "audit-2026-10-20.md",
     "benchmark-plan-2026-10-20.md",
     "p0014-field-investigation.md",
+    "diagnostics.md",
 )
 
 DOCS_PATH = "/docs/"
@@ -109,6 +112,8 @@ _DOC_NOTES = {
     "qr-dynamic.md": "二维码动态内容：内容随本机地址变化",
     "audit-2026-10-20.md": "2026-10-20 审计记录",
     "benchmark-plan-2026-10-20.md": "2026-10-20 基准计划",
+    "diagnostics.md": ("P0015 运行诊断：三个契约、五类来源、三条硬规则、请求预算、"
+                       "故障注入 S1–S10 与性能对比"),
     "p0014-field-investigation.md": ("P0014 现场异常调查：为什么「板子不可达」与「状态文件在更新」可以同时成立"
                                     "（含 timestamp 语义的实测）"),
 }
@@ -118,6 +123,8 @@ PAGE_NOTES = {
     "board.html": "展示用：分析画面 + 车位按钮 + 点空位直接规划",
     "navigation.html": "车载导航：点空位出路线，手机可用（二维码就指向这里）",
     "overview.html": "三路总览：B1–B4 视觉 vs 地磁、RFID 标签、各源新鲜度",
+    "diagnostics.html": ("运行诊断：视频输入、视觉处理、数据发布、板子、灯带、道闸、RFID/地磁、"
+                         "Beacon、故障事件、有证据的传导链。只读"),
 }
 
 # The three contracts are fixed system capability, not runtime artefacts: they are the interface the
@@ -153,6 +160,9 @@ PC_API = {
                            "否则黄灯会一直指着上一个目标"),
     "/api/qr": ("GET", "只读", "当前导航地址的二维码模块矩阵，板子面板用"),
     "/go": ("GET", "只读（302 跳转）", "短地址，跳到 /web/navigation.html。面板上的二维码用它"),
+    "/api/diag": ("GET", "只读",
+                  "运行时诊断聚合：PC 的视频/处理/发布 + 板子的 LED/道闸/Beacon/RFID/地磁，"
+                  "每段带来源、年龄与确定性。板子最多每秒问一次，结果共享"),
     "/docs/<名字>": ("GET", "只读",
                      "项目文档，按白名单逐个文件放行。名字必须与白名单完全一致，"
                      "而且解析后的真实路径必须仍在 docs/ 内（防符号链接越界）"),
@@ -184,6 +194,12 @@ BOARD_ROUTE_NOTES = {
     "/api/mag": ("GET", "只读", "4 颗 QMC5883P 的 XYZ、field_ut、量程、reads/errors"),
     "/api/rfid": ("GET", "只读", "UHF 标签 EPC、RSSI、端口、读取次数、四端口统计"),
     "/api/qr-status": ("GET", "只读", "面板二维码有效性：是否有效、上次成功时间、当前 URL"),
+    "/api/diag": ("GET", "只读",
+                  "板子运行时诊断：身份/网络、服务地址与来源、Beacon 接收计数、相机计数与 VSYNC、"
+                  "LED 拉取与逻辑输出、道闸状态、RFID/地磁。不取帧、不拉文档、不动舵机"),
+    "/api/camera-diag": ("GET", "只读",
+                         "相机被动探针：VSYNC 边沿计数与间隔。P0015 之前这个 URI 从未被注册"
+                         "（注册函数没有调用点），实测 404；现在已接上"),
     "/api/ota/check": ("POST", "主动操作", "触发一次固件升级检查。会访问网络拉清单，秒级返回"),
     "/api/bench": ("POST", "主动操作", "纯相机吞吐测量，固定跑 20 秒，期间独占帧队列，现有 vision 会掉帧"),
 }
@@ -192,9 +208,10 @@ BOARD_ROUTE_NOTES = {
 # exists and is declared in the header, and nothing calls it. Measured on the live board: 404. Listed
 # here so the absence is a documented fact rather than an omission, and so nobody "re-adds" it to the
 # console thinking it works.
-BOARD_ROUTE_DEAD = {
-    "/api/camera-diag": "camera_diag_register() 只有定义和声明，全仓库没有调用点；实测 GET → 404",
-}
+# Empty since P0015: camera_diag_register() was the only entry, and it is now called from
+# stream_server_start(). Kept as a table rather than prose so that a future dead registration
+# has somewhere to be reported instead of being quietly filtered out of the list above.
+BOARD_ROUTE_DEAD = {}
 
 SERVICE_ROWS = (
     # name, port, proto, where, how it starts, optional?, note
@@ -446,21 +463,23 @@ def board_routes() -> list:
         except OSError:
             continue
 
-    # Which symbols register a handler, and from which function.
-    registrars = {}                        # symbol -> enclosing function name
-    for text in bodies.values():
+    # Which symbols register a handler, and from which function. Parsed per file: `uri` is a
+    # local variable name, and two files both having one is normal C, not a conflict - reading
+    # the concatenation made diag.c's `uri` answer for camera_diag.c's, which is how this got
+    # missed the first time.
+    registrars = []                 # (file, symbol, enclosing function)
+    for name, text in bodies.items():
         for match in re.finditer(r"httpd_register_uri_handler\s*\([^,]+,\s*&(\w+)\s*\)", text):
             symbol = match.group(1)
-            func = _enclosing_function(text, match.start())
-            registrars[symbol] = func
+            registrars.append((name, symbol, _enclosing_function(text, match.start())))
 
-    # A registrar is reachable if its function is called from somewhere other than its own body.
+    # Reachability, from the whole tree: a registering function that nothing calls is dead code.
     every = "\n".join(bodies.values())
     routes = []
-    for symbol, func in registrars.items():
+    for name, symbol, func in registrars:
         reachable = func in ("stream_server_start", "app_main") or \
             len(re.findall(r"\b%s\s*\(" % re.escape(func), every)) > 1
-        uri, method = _uri_and_method(every, symbol)
+        uri, method = _uri_and_method(bodies[name], symbol)     # same file, always
         if uri is None:
             continue
         entry = (uri, method, "reachable" if reachable else "unreachable")
@@ -785,6 +804,9 @@ OVERVIEW_PATH = "/api/overview"
 OVERVIEW_PAGE = "/web/overview.html"
 MAG_BASELINE_PATH = os.path.join(ROOT, "data", "mag_baseline.json")
 RFID_TOOL_DIR = os.path.abspath(os.path.join(ROOT, "..", "tools", "rfid"))
+DIAG_PATH = "/api/diag"
+RUNTIME_PATH = os.path.join(ROOT, "out", "runtime_diag.json")
+EVENTS_PATH = os.path.join(ROOT, "out", "events.json")
 QR_PATH = "/api/qr"
 GO_PATH = "/go"
 NAV_PATH = "/web/navigation.html"
@@ -891,6 +913,8 @@ class Handler(SimpleHTTPRequestHandler):
     map_path = os.path.join(ROOT, "out", "parking_map.json")
     state_path = os.path.join(ROOT, "out", "parking_state.json")
     route_path = os.path.join(ROOT, "out", "route.json")
+    runtime_path = RUNTIME_PATH
+    events_path = EVENTS_PATH
 
     # No caching anywhere: the page polls the state and the route, and a cached contract would
     # be the one thing worse than a stale one - a stale one you cannot tell is stale.
@@ -913,6 +937,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._qr()
         if parsed.path == OVERVIEW_PATH:
             return self._overview()
+        if parsed.path == DIAG_PATH:
+            return self._diag()
         if parsed.path.startswith(DOCS_PATH):
             return self._doc(parsed.path)
         if parsed.path != API_PATH:
@@ -963,6 +989,45 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _diag(self) -> None:
+        """GET /api/diag - the PC's view of everything, in one read-only document.
+
+        Assembled from files this server already has and one budgeted request to the board.
+        Nothing here writes a business document; the board is polled at most once a second
+        and the answer is shared, because the camera behind it has a single frame queue and
+        a diagnostics page left open must not cost frames.
+        """
+        try:
+            document = self._diag_document()
+        except Exception as exc:                       # noqa: BLE001 - a diagnostic must not 500
+            return self._json(500, {"error": f"{type(exc).__name__}: {exc}",
+                                    "schema": diagnostics.SCHEMA})
+        return self._json(200, document)
+
+    def _diag_document(self) -> dict:
+        sources = self._diag_sources()
+        return diagnostics.build(
+            runtime_path=self.runtime_path,
+            state_path=self.state_path,
+            map_path=self.map_path,
+            route_path=self.route_path,
+            board=sources["board"],
+            events=sources["events"] if sources["events_loaded"] else None,
+        )
+
+    def _diag_sources(self) -> dict:
+        """Created once per server: one board poller, one event log, shared by every caller."""
+        if getattr(self.server, "diag_sources", None) is None:
+            board_host, _source = board_address()
+            poller = diagnostics.BoardPoller(board_host)
+            log = events_module.EventLog(self.events_path)
+            self.server.diag_sources = {
+                "board": poller,
+                "events": log,
+                "events_loaded": os.path.exists(self.events_path),
+            }
+        return self.server.diag_sources
 
     def _overview(self) -> None:
         """Vision, magnetometer and RFID in one document, each with its own freshness."""
@@ -1131,12 +1196,15 @@ def start_lifecycle(state_path: str, route_path: str, period: float = 0.5):
 
 def serve(port: int = 8010, root: str = ROOT, map_path: str = None,
           state_path: str = None, route_path: str = None,
-          host: str = "127.0.0.1") -> ThreadingHTTPServer:
+          host: str = "127.0.0.1", runtime_path: str = None,
+          events_path: str = None) -> ThreadingHTTPServer:
     """Build the server without starting it, so a test can drive it on a random port."""
     handler = type("BoundHandler", (Handler,), {
         "map_path": map_path or Handler.map_path,
         "state_path": state_path or Handler.state_path,
         "route_path": route_path or Handler.route_path,
+        "runtime_path": runtime_path or Handler.runtime_path,
+        "events_path": events_path or Handler.events_path,
     })
     return ThreadingHTTPServer((host, port),
                                lambda *a, **kw: handler(*a, directory=root, **kw))

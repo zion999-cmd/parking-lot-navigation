@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -48,6 +50,28 @@ bool gate_start(void);
 
 /** Current state for the diagnostics line: "closed" / "opening" / "open" / "closing" / "off". */
 const char *gate_status(void);
+
+/*
+ * The gate's runtime state, for /api/diag.
+ *
+ * gate_status() is a sentence; diagnosing needs the inputs behind it. In particular the
+ * difference between "we commanded the arm up" and "the switch says a car is here" is the
+ * whole question when someone reports the gate behaving oddly, and a servo has no way to
+ * report where it actually went - so the commanded pulse is reported as a command, with
+ * confirmed = false, rather than dressed up as a position.
+ *
+ * Read-only: copies five variables.
+ */
+typedef struct {
+    const char *state;           /* gate_status() */
+    int switch_level;            /* debounced contact level, -1 = the gate task never ran */
+    int switch_debounced;        /* 1 when the debounce timer is satisfied */
+    int64_t hold_age_ms;         /* how long the switch has been held, -1 = not held */
+    int servo_us;                /* current commanded pulse width */
+    int ramping;                 /* a ramp is in progress */
+} gate_diag_t;
+
+void gate_diag(gate_diag_t *out);
 
 #ifdef __cplusplus
 }

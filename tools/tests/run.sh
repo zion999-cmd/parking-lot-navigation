@@ -20,6 +20,10 @@ echo "compiling $MAIN/urlhost.c + urlhost_test.c with $CC"
 "$CC" -std=c17 -Wall -Wextra -Werror -I"$MAIN" \
       "$MAIN/urlhost.c" "$HERE/urlhost_test.c" -o "$OUT/urlhost_test"
 
+echo "compiling $MAIN/diag_json.c + diag_json_test.c with $CC"
+"$CC" -std=c17 -Wall -Wextra -Werror -I"$MAIN" \
+      "$MAIN/diag_json.c" "$HERE/diag_json_test.c" -o "$OUT/diag_json_test"
+
 echo "compiling $MAIN/qr_matrix.c + qr_matrix_test.c with $CC"
 "$CC" -std=c17 -Wall -Wextra -Werror -I"$MAIN" \
       "$MAIN/qr_matrix.c" "$HERE/qr_matrix_test.c" -o "$OUT/qr_matrix_test"
@@ -28,6 +32,7 @@ rc=0
 "$OUT/version_test" || rc=1
 "$OUT/urlhost_test" || rc=1
 "$OUT/qr_matrix_test" || rc=1
+"$OUT/diag_json_test" || rc=1
 python3 "$HERE/ota_manifest_test.py" || rc=1
 rm -rf "$OUT"
 exit $rc

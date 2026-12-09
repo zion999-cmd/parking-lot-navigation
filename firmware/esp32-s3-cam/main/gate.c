@@ -1,5 +1,7 @@
 #include "gate.h"
 
+#include <string.h>
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -451,4 +453,29 @@ const char *gate_status(void)
 {
     gate_state_t s = s_state;
     return (s >= GATE_OFF && s <= GATE_CLOSING) ? STATE_NAME[s] : "?";
+}
+
+void gate_diag(gate_diag_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->state = gate_status();
+    out->switch_level = -1;          /* the task never ran, so nothing was sampled */
+    out->hold_age_ms = -1;
+
+    if (s_state == GATE_OFF) {
+        /* Not running: report no switch reading rather than the zero-initialised false,
+         * which would read as "the contact is definitely released". */
+        return;
+    }
+
+    out->switch_level = s_debounced ? 1 : 0;
+    out->switch_debounced = s_candidate == s_debounced;
+    if (s_hold_since_us >= 0) {
+        out->hold_age_ms = (esp_timer_get_time() - s_hold_since_us) / 1000;
+    }
+    out->servo_us = s_pulse_us;
+    out->ramping = s_ramping ? 1 : 0;
 }

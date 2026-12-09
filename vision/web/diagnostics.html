@@ -1,0 +1,541 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运行诊断 · 停车场</title>
+<!--
+  Read-only. There is not a single control on this page, on purpose: a diagnostic that can
+  change the thing it is diagnosing answers a different question next time.
+
+  Design rules that come from P0015 rather than from taste:
+
+  * Every section shows where its numbers came from, how old they are, and whether they
+    were observed, inferred or are unknown. "Unknown" is a first-class rendering - grey,
+    with the reason - never a zero.
+  * Nothing is collapsed into one online/offline light. The interesting failures are
+    combinations (frames arriving while the strip cannot fetch), and a single lamp cannot
+    express a combination.
+  * The page works when parts are missing. No JS framework, no build step, and every
+    fetcher is individually guarded: a section that cannot load says so and the rest of the
+    page keeps working.
+  * The board's ages and the PC's ages are printed as they arrive. They are not compared,
+    and no timeline is invented by mixing the two clocks.
+-->
+<style>
+ :root{
+   --bg:#0f1115; --fg:#e6e9ef; --dim:#93a0b4; --line:#232833;
+   --ok:#7ee787; --warn:#ffb86c; --bad:#ff6b6b; --unk:#6e7681; --link:#66d9ff;
+ }
+ *{box-sizing:border-box}
+ body{font:15px/1.6 -apple-system,"PingFang SC",system-ui;margin:1.6em auto;padding:0 1.1em;
+      background:var(--bg);color:var(--fg);max-width:1080px}
+ h1{font-size:19px;margin:0 0 2px}
+ h2{font-size:14px;color:var(--dim);margin:26px 0 8px;font-weight:600;
+    border-bottom:1px solid var(--line);padding-bottom:5px}
+ a{color:var(--link);text-decoration:none} a:hover{text-decoration:underline}
+ code{color:#d2a8ff;overflow-wrap:anywhere}
+ .dim{color:var(--dim)} .small{font-size:12px}
+ .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+ .card{background:#141821;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+ .card h3{margin:0 0 6px;font-size:13px;font-weight:600;display:flex;justify-content:space-between;
+          gap:8px;align-items:baseline}
+ .card .val{font-size:20px;font-variant-numeric:tabular-nums}
+ .card .sub{font-size:11.5px;color:var(--dim);margin-top:2px}
+ .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)} .unk{color:var(--unk)}
+ .pill{font-size:10.5px;padding:1px 6px;border-radius:9px;border:1px solid var(--line);
+       color:var(--dim);white-space:nowrap}
+ .pill.observed{color:var(--ok);border-color:#1d3a1d}
+ .pill.inferred{color:var(--warn);border-color:#3a2f1d}
+ .pill.unknown{color:var(--unk);border-style:dashed}
+ table{width:100%;border-collapse:collapse;table-layout:fixed}
+ td,th{padding:4px 10px 4px 0;vertical-align:top;text-align:left;
+       overflow-wrap:anywhere;word-break:break-word;border-bottom:1px solid #1a1e27}
+ th{font-weight:600;color:var(--dim);font-size:12px}
+ td.k{width:30%;color:var(--dim)}
+ .events td{font-size:12.5px}
+ .t{font-variant-numeric:tabular-nums;color:var(--dim);white-space:nowrap}
+ .note{background:#151922;border-left:2px solid var(--line);padding:8px 12px;border-radius:0 6px 6px 0;
+       font-size:12.5px;color:var(--dim);margin:10px 0}
+ .chain{font-size:12.5px;color:var(--dim)}
+ .chain b{color:var(--fg)}
+</style>
+
+<h1>运行诊断</h1>
+<div class="dim small">
+  只读 · 每项都标出来源、年龄与确定性 ·
+  <a href="/">返回系统控制台</a>
+</div>
+
+<div id="banner" class="note" style="display:none"></div>
+
+<h2>1 · 摘要</h2>
+<div id="summary" class="grid"></div>
+
+<h2>2 · 采集输入（PC）</h2>
+<div id="input" class="grid"></div>
+<div id="inputNote" class="note small" style="display:none"></div>
+
+<h2>3 · 视觉处理与车位状态</h2>
+<div id="perception" class="grid"></div>
+<div id="perceptionNote" class="note small" style="display:none"></div>
+
+<h2>4 · 数据发布</h2>
+<div id="publish"></div>
+
+<h2>5 · 板子（ESP32）</h2>
+<div id="board" class="grid"></div>
+<div id="boardDetail"></div>
+
+<h2>6 · 灯带（LED）</h2>
+<div id="led" class="grid"></div>
+<div id="ledNote" class="note small" style="display:none"></div>
+
+<h2>7 · 道闸（Gate）</h2>
+<div id="gate" class="grid"></div>
+
+<h2>8 · RFID 与地磁</h2>
+<div id="readers" class="grid"></div>
+
+<h2>9 · Beacon 发现</h2>
+<div id="beacon" class="grid"></div>
+<div id="beaconNote" class="note small" style="display:none"></div>
+
+<h2>10 · 最近故障事件</h2>
+<div id="events" class="small dim">加载中…</div>
+
+<h2>11 · 有证据支持的故障传导链</h2>
+<div id="chains" class="chain"></div>
+
+<div class="note small" style="margin-top:26px">
+  本页不写入任何业务文档，不拉视频流，不执行 Benchmark，也不控制任何硬件。
+  它读取 <code>/api/diag</code>（本机聚合）、<code>/out/*</code> 文档，以及板子的 <code>/api/diag</code>
+  ——板子是每最多 1 秒问一次、结果共享的，因为板子只有一个帧队列。
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function pill(certainty) {
+  const c = certainty || "unknown";
+  const label = c === "observed" ? "实测" : c === "inferred" ? "推断" : "未知";
+  return `<span class="pill ${esc(c)}">${label}</span>`;
+}
+
+function age(seconds) {
+  if (seconds == null) return "—";
+  const s = Number(seconds);
+  if (!isFinite(s)) return "—";
+  if (s < 1.5) return "刚刚";
+  if (s < 90) return `${s.toFixed(1)} 秒前`;
+  if (s < 5400) return `${Math.round(s / 60)} 分钟前`;
+  return `${(s / 3600).toFixed(1)} 小时前`;
+}
+
+function card(title, value, sub, kind, certainty) {
+  return `<div class="card"><h3><span>${esc(title)}</span>${certainty ? pill(certainty) : ""}</h3>
+    <div class="val ${kind || ""}">${value}</div>
+    <div class="sub">${sub || ""}</div></div>`;
+}
+
+function unknownCard(title, reason) {
+  return card(title, `<span class="unk">未知</span>`,
+              esc(reason || "没有可用数据"), "unk", "unknown");
+}
+
+function table(rows) {
+  if (!rows.length) return "";
+  return `<table>${rows.map(([k, v]) => `<tr><td class="k">${esc(k)}</td><td>${v}</td></tr>`).join("")}</table>`;
+}
+
+/* ---- the one fetch, and what to do when it fails ------------------------- */
+let doc = null;
+
+async function load() {
+  try {
+    const response = await fetch("/api/diag", {cache: "no-store"});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    doc = await response.json();
+    $("banner").style.display = "none";
+  } catch (err) {
+    doc = null;
+    const banner = $("banner");
+    banner.style.display = "";
+    banner.innerHTML = `<b class="bad">诊断聚合接口不可达</b>（${esc(err.message)}）。`
+      + `<br>下面每一节都会显示为未知 —— 这是对的：拿不到数据时不能显示上一次的读数。`
+      + `<br>业务页面不受影响：<a href="/web/navigation.html">导航</a> ·
+         <a href="/web/overview.html">总览</a> · <a href="/">控制台</a>`;
+  }
+  render();
+}
+
+function section(name) {
+  const s = (doc && doc.sections && doc.sections[name]) || null;
+  return s;
+}
+
+function render() {
+  renderSummary();
+  renderInput();
+  renderPerception();
+  renderPublish();
+  renderBoard();
+  renderLed();
+  renderGate();
+  renderReaders();
+  renderBeacon();
+  renderEvents();
+  renderChains();
+}
+
+/* ---- 1 summary ---------------------------------------------------------- */
+function renderSummary() {
+  if (!doc) {
+    $("summary").innerHTML = unknownCard("整体", "诊断接口不可达");
+    return;
+  }
+  const pc = section("pc") || {};
+  const input = pc.input || {};
+  const perception = section("perception") || {};
+  const board = section("board") || {};
+  const counts = perception.counts || {};
+  const total = perception.total || 0;
+
+  const inputState = (pc.certainty !== "observed")
+    ? ["未知", "unk"]
+    : (input.connected && (input.last_frame_age_s == null || input.last_frame_age_s < 3))
+      ? ["有帧", "ok"] : ["无帧", "bad"];
+
+  const boardState = board.certainty === "observed" ? ["可达", "ok"] : ["未知", "unk"];
+  const baysState = total
+    ? (counts.UNKNOWN === total ? ["全 UNKNOWN", "warn"] : [`${counts.EMPTY} 空 / ${counts.OCCUPIED} 占`, "ok"])
+    : ["未知", "unk"];
+  const publish = section("publish") || {};
+  const pubState = publish.write_ok === false ? ["写失败", "bad"]
+    : publish.state_document_age_s == null ? ["未知", "unk"]
+    : (publish.state_document_age_s < 5 ? ["在发布", "ok"] : ["过期", "warn"]);
+
+  $("summary").innerHTML = [
+    card("视频输入", `<span class="${inputState[1]}">${inputState[0]}</span>`,
+         `源 <code>${esc(input.source_effective || "—")}</code><br>`
+         + `最近一帧 ${age(input.last_frame_age_s)}`, inputState[1], pc.certainty),
+    card("状态发布", `<span class="${pubState[1]}">${pubState[0]}</span>`,
+         `文档 ${age(publish.state_document_age_s)} · 目标 ${esc(publish.route_target || "无")}`,
+         pubState[1], publish.certainty),
+    card("车位", `<span class="${baysState[1]}">${baysState[0]}</span>`,
+         `共 ${total} 个 · 文档 ${age(perception.age_s)}`, baysState[1], perception.certainty),
+    card("板子", `<span class="${boardState[1]}">${boardState[0]}</span>`,
+         board.certainty === "observed"
+           ? `固件 ${esc(board.data.identity.firmware)} · RSSI ${esc(board.data.identity.rssi_dbm)} dBm`
+           : esc(board.reason || "没有回答"), boardState[1], board.certainty),
+  ].join("");
+}
+
+/* ---- 2 input ------------------------------------------------------------ */
+function renderInput() {
+  const pc = section("pc");
+  if (!pc || pc.certainty !== "observed") {
+    $("input").innerHTML = unknownCard("采集输入",
+      pc ? pc.reason : "诊断接口不可达");
+    $("inputNote").style.display = "none";
+    return;
+  }
+  const i = pc.input || {};
+  const stalled = i.last_frame_age_s == null || i.last_frame_age_s > 3;
+  $("input").innerHTML = [
+    card("配置的源", `<code class="small">${esc(i.source_configured || "—")}</code>`,
+         `后端 ${esc(i.backend || "—")}`),
+    card("实际使用的源", `<code class="small">${esc(i.source_effective || "—")}</code>`,
+         i.source_configured === i.source_effective
+           ? "与配置一致" : "<span class='warn'>与配置不同</span>"),
+    card("连接", i.connected ? '<span class="ok">已连上</span>' : '<span class="bad">未连上</span>',
+         `重连 ${esc(i.reconnects == null ? "—" : i.reconnects)} 次`),
+    card("最近一帧", stalled ? '<span class="bad">无新帧</span>' : `<span class="ok">${age(i.last_frame_age_s)}</span>`,
+         `接收 ${esc(i.frames_received == null ? "—" : i.frames_received)} 帧 · `
+         + `${esc(i.receive_fps == null ? "—" : i.receive_fps)} fps`),
+    card("解码失败", `${esc(i.decode_failures == null ? "—" : i.decode_failures)}`,
+         `跳过 ${esc(i.frames_skipped == null ? "—" : i.frames_skipped)} 帧（消费者来不及取）`),
+  ].join("");
+  /* The distinction the section exists for. */
+  if (i.connected && stalled) {
+    $("inputNote").style.display = "";
+    $("inputNote").innerHTML = `<b class="warn">连接存在，但没有新帧。</b>`
+      + `重连计数说明 HTTP 流是通的；<code>last_frame_age_s</code> 说明它没有在交付图像。`
+      + `这两件事在诊断里必须分开，因为处理方式完全不同：前者查网络，后者查相机。`;
+  } else {
+    $("inputNote").style.display = "none";
+  }
+}
+
+/* ---- 3 perception ------------------------------------------------------- */
+function renderPerception() {
+  const p = section("perception");
+  const pc = section("pc");
+  if (!p || p.certainty !== "observed") {
+    $("perception").innerHTML = unknownCard("车位状态", p ? p.reason : "诊断接口不可达");
+    $("perceptionNote").style.display = "none";
+    return;
+  }
+  const c = p.counts || {};
+  const a = (pc && pc.analysis) || {};
+  $("perception").innerHTML = [
+    card("EMPTY", `<span class="ok">${esc(c.EMPTY || 0)}</span>`, `共 ${esc(p.total || 0)} 个车位`),
+    card("OCCUPIED", `<span class="warn">${esc(c.OCCUPIED || 0)}</span>`,
+         p.vehicle && p.vehicle.location ? `车辆在 ${esc(p.vehicle.location.id || p.vehicle.location.kind)}` : ""),
+    card("UNKNOWN", `<span class="${c.UNKNOWN === p.total ? "bad" : "unk"}">${esc(c.UNKNOWN || 0)}</span>`,
+         p.all_unknown_reason ? esc(p.all_unknown_reason) : "正常业务判定"),
+    card("处理帧率", esc(a.analyze_fps == null ? "—" : `${a.analyze_fps} fps`),
+         `已处理 ${esc(a.frames_analyzed == null ? "—" : a.frames_analyzed)} 帧 · ${age(a.last_analyzed_age_s)}`),
+  ].join("");
+  if (p.all_unknown_reason) {
+    $("perceptionNote").style.display = "";
+    $("perceptionNote").innerHTML = `<b class="warn">全场 UNKNOWN，原因：${esc(p.all_unknown_reason)}</b>`
+      + `。这是设计好的行为——不知道就不说话。它区别于“通信故障”：`
+      + `文档仍在正常发布，只是这一轮不是从画面得出的结论。`;
+  } else {
+    $("perceptionNote").style.display = "none";
+  }
+}
+
+/* ---- 4 publish ---------------------------------------------------------- */
+function renderPublish() {
+  const p = section("publish");
+  if (!p) { $("publish").innerHTML = '<div class="dim small">诊断接口不可达</div>'; return; }
+  const write = p.write_ok === true ? '<span class="ok">成功</span>'
+    : p.write_ok === false ? `<span class="bad">失败（${esc(p.reason || "写入异常")}）</span>`
+    : '<span class="unk">未知</span>';
+  $("publish").innerHTML = table([
+    ["状态文档", `最近发布 ${age(p.state_document_age_s)} ${pill(p.certainty)}`],
+    ["地图文档", p.map_present ? '<span class="ok">存在</span>' : '<span class="warn">未生成</span>'],
+    ["路线文档", p.route_present
+      ? `${p.route_ok ? '<span class="ok">有路线</span>' : '<span class="warn">被拒绝/无目标</span>'}`
+        + `${p.route_target ? ` · 目标 <code>${esc(p.route_target)}</code>` : ""}`
+      : '<span class="warn">未生成</span>'],
+    ["最近一次写入", write],
+    ["写入失败次数", `${esc(p.write_failures == null ? "—" : p.write_failures)}`],
+  ]);
+}
+
+/* ---- 5 board ------------------------------------------------------------ */
+function renderBoard() {
+  const b = section("board");
+  if (!b || b.certainty !== "observed") {
+    $("board").innerHTML = unknownCard("板子", b ? b.reason : "诊断接口不可达");
+    $("boardDetail").innerHTML = "";
+    return;
+  }
+  const d = b.data || {};
+  const id = d.identity || {};
+  const cam = d.camera || {};
+  $("board").innerHTML = [
+    card("固件", esc(id.firmware || "—"), `运行 ${((id.uptime_ms || 0) / 1000 / 60).toFixed(1)} 分钟`),
+    card("网络", `<span class="${id.wifi === "connected" ? "ok" : "bad"}">${esc(id.wifi || "—")}</span>`,
+         `IP ${esc(id.ip || "—")} · RSSI ${esc(id.rssi_dbm)} dBm`),
+    card("相机", `${esc(cam.fps == null ? "—" : `${cam.fps} fps`)}`,
+         `已发 ${esc(cam.frames_sent == null ? "—" : cam.frames_sent)} 帧 · 客户端 ${esc(cam.clients)}`),
+    card("VSYNC", cam.vsync && cam.vsync.certainty === "known"
+      ? `${esc(cam.vsync.rising)} 次上升沿` : '<span class="unk">未测量</span>',
+      cam.vsync && cam.vsync.certainty === "known"
+        ? `平均间隔 ${esc(cam.vsync.max_us)} µs` : esc(cam.vsync && cam.vsync.reason)),
+  ].join("");
+  $("boardDetail").innerHTML = table([
+    ["服务地址", `<code>${esc((d.server || {}).host || "—")}</code>
+      ${pill((d.server || {}).certainty)} 来源 ${esc((d.server || {}).source || "—")}`],
+    ["编译期地址", `<code>${esc((d.server || {}).configured || "—")}</code>`],
+    ["帧率一致", `板子 ${esc(cam.fps)} fps ／ 本机收到 ${esc((section("pc").input || {}).receive_fps)} fps`],
+  ]);
+}
+
+/* ---- 6 led -------------------------------------------------------------- */
+function renderLed() {
+  const b = section("board");
+  if (!b || b.certainty !== "observed" || !b.data.led) {
+    $("led").innerHTML = unknownCard("灯带", b && b.certainty !== "observed"
+      ? "板子不可达，灯带状态无从得知" : "板子没有报告灯带状态");
+    $("ledNote").style.display = "none";
+    return;
+  }
+  const l = b.data.led;
+  const modeClass = l.mode === "business" ? "ok" : (l.mode === "disabled" ? "unk" : "warn");
+  const fetchClass = l.last_fetch === "ok" ? "ok" : (l.last_fetch === "never" ? "unk" : "bad");
+  $("led").innerHTML = [
+    card("逻辑输出", `<span class="${modeClass}">${esc(l.mode || "—")}</span>`,
+         l.blank_reason ? esc(l.blank_reason) : "按车位颜色输出"),
+    card("最近拉取", `<span class="${fetchClass}">${esc(l.last_fetch || "—")}</span>`,
+         `${age((l.last_attempt_age_ms || 0) / 1000)} · HTTP ${esc(l.http_code || "—")}`),
+    card("最近成功", l.last_fetch_ok_age_ms == null ? '<span class="unk">从未</span>'
+      : `<span class="ok">${age(l.last_fetch_ok_age_ms / 1000)}</span>`,
+      `解析成功 ${age(l.last_parse_ok_age_ms == null ? null : l.last_parse_ok_age_ms / 1000)}`),
+    card("文档时间戳", l.document_ts == null ? '<span class="unk">无</span>'
+      : `<code class="small">${esc(l.document_ts)}</code>`,
+      `板子算出的年龄 ${l.document_age_ms == null ? "—" : (l.document_age_ms / 1000).toFixed(1) + " 秒"}`),
+    card("车位计数", `${esc((l.bays || {}).empty)} 空 / ${esc((l.bays || {}).occupied)} 占`,
+      `其他 ${esc((l.bays || {}).other)} · 文档含 ${esc((l.bays || {}).known)} 个`),
+    card("物理发光", '<span class="unk">未验证</span>',
+      "WS2812 无回读；没有光电或摄像头校验", "unk", "unknown"),
+  ].join("");
+  $("ledNote").style.display = "";
+  $("ledNote").innerHTML = `<b>“逻辑输出”与“物理发光”是两件事。</b>`
+    + `前者是固件算出来应该显示什么（<code>${esc(l.mode)}</code>），后者需要看灯。`
+    + `没有光电反馈，本页<b>不会</b>声称灯珠实际亮或灭。`
+    + `<br>拉取地址 <code>${esc(l.url || "—")}</code>`;
+}
+
+/* ---- 7 gate ------------------------------------------------------------- */
+function renderGate() {
+  const b = section("board");
+  if (!b || b.certainty !== "observed" || !b.data.gate) {
+    $("gate").innerHTML = unknownCard("道闸", "板子不可达，道闸状态无从得知");
+    return;
+  }
+  const g = b.data.gate;
+  const sw = g.switch || {};
+  $("gate").innerHTML = [
+    card("状态机", `<span class="${g.state === "off" ? "unk" : "ok"}">${esc(g.state || "—")}</span>`,
+      g.ramping ? "舵机正在缓动" : "舵机静止"),
+    card("限位开关", sw.level == null ? '<span class="unk">未运行</span>'
+      : (sw.level ? '<span class="warn">压下</span>' : '<span class="ok">松开</span>'),
+      sw.level == null ? "道闸任务没起来" : `去抖 ${sw.debounced ? "已稳定" : "计时中"}`),
+    card("机械位置", '<span class="unk">无反馈</span>',
+      `指令脉宽 ${esc(g.servo_us)} µs · 舵机无位置回读`, "unk", "unknown"),
+    card("按住时长", g.hold_age_ms == null ? "—" : `${(g.hold_age_ms / 1000).toFixed(1)} 秒`,
+      "开关松开后开始计时"),
+  ].join("");
+}
+
+/* ---- 8 readers ---------------------------------------------------------- */
+function renderReaders() {
+  const b = section("board");
+  if (!b || b.certainty !== "observed") {
+    $("readers").innerHTML = unknownCard("RFID / 地磁", "板子不可达");
+    return;
+  }
+  const r = b.data.rfid || {};
+  const m = b.data.mag || {};
+  const rfidLabel = {
+    "tag-present": ["有标签", "ok"], "no-tag": ["无标签（读写器正常）", "dim"],
+    "error": ["读取异常", "bad"], "no-data": ["未采集", "unk"],
+    "absent": ["未安装", "unk"], "stale": ["数据过期", "warn"],
+  }[r.state] || ["未知", "unk"];
+  const magLabel = {
+    "ok": ["采集正常", "ok"], "degraded": ["部分通道失败", "warn"],
+    "error": ["采集异常", "bad"], "absent": ["未安装", "unk"], "unknown": ["未知", "unk"],
+  }[m.state] || ["未知", "unk"];
+  $("readers").innerHTML = [
+    card("RFID", `<span class="${rfidLabel[1]}">${rfidLabel[0]}</span>`
+      + (r.reads != null ? ` <span class="dim small">${esc(r.reads)} 帧</span>` : ""),
+      "“无标签”和“读取异常”是两件事，不要合并"),
+    card("地磁", `<span class="${magLabel[1]}">${magLabel[0]}</span>`,
+      `${esc(m.channels == null ? "—" : m.channels)} 通道 · ${esc(m.reads == null ? "—" : m.reads)} 次读 · `
+      + `<span class="${m.errors ? "warn" : ""}">${esc(m.errors == null ? "—" : m.errors)} 次错</span>`),
+  ].join("");
+}
+
+/* ---- 9 beacon ----------------------------------------------------------- */
+function renderBeacon() {
+  const b = section("board");
+  if (!b || b.certainty !== "observed" || !b.data.beacon) {
+    $("beacon").innerHTML = unknownCard("Beacon", "板子不可达 —— PC 侧只能看到自己发了多少包，看不到板子收没收到");
+    $("beaconNote").style.display = "none";
+    return;
+  }
+  const n = b.data.beacon;
+  const heard = n.count > 0;
+  $("beacon").innerHTML = [
+    card("接收次数", heard ? `<span class="ok">${esc(n.count)}</span>` : '<span class="bad">0</span>',
+      heard ? `最近 ${age((n.last_age_ms || 0) / 1000)}` : "板子从未收到广播"),
+    card("报文来源", `<code class="small">${esc(n.last_from || "—")}</code>`,
+      `地址变化 ${n.last_changed_age_ms == null ? "从未" : age(n.last_changed_age_ms / 1000)}`),
+    card("当前生效", `<code class="small">${esc((b.data.server || {}).host || "—")}</code>`,
+      `来源 ${esc((b.data.server || {}).source)}`),
+  ].join("");
+  $("beaconNote").style.display = "";
+  $("beaconNote").innerHTML = `<b>这些数字来自板子，不是来自 PC。</b>`
+    + `PC 侧的 beacon 只知道“我发了 N 个包”；能否收到，只有板子的计数器能回答 —— `
+    + `在过滤广播的网络（手机热点、访客 VLAN）上，两者可以完全不同。`
+    + `本页不把“PC 发了”当作“板子收到了”的证明。`;
+}
+
+/* ---- 10 events ---------------------------------------------------------- */
+function renderEvents() {
+  const e = section("events");
+  if (!e || e.certainty !== "observed" || !(e.recent || []).length) {
+    $("events").innerHTML = `<div class="dim small">`
+      + (doc ? "暂无记录到的事件。没有事件通常意味着没有状态转换，而不是事件记录坏了："
+               + "它只在状态变化时写入。" : "诊断接口不可达")
+      + `</div>`;
+    return;
+  }
+  const rows = e.recent.map(ev => {
+    const when = new Date(ev.at * 1000);
+    const hh = String(when.getHours()).padStart(2, "0");
+    const mm = String(when.getMinutes()).padStart(2, "0");
+    const ss = String(when.getSeconds()).padStart(2, "0");
+    const good = ev.to === "frames" || ev.to === "ok" || ev.to === "connected"
+      || ev.to === "business" || ev.to === "reachable" || ev.to === "heard";
+    return `<tr>
+      <td class="t">${hh}:${mm}:${ss}</td>
+      <td>${esc(ev.source)}</td>
+      <td>${esc(ev.from || "—")} → <span class="${good ? "ok" : "warn"}">${esc(ev.to)}</span></td>
+      <td class="dim">${esc(ev.reason || "")}</td></tr>`;
+  }).join("");
+  $("events").innerHTML = `<table class="events">
+    <tr><th style="width:14%">时间</th><th style="width:20%">来源</th>
+        <th style="width:26%">状态转换</th><th>原因</th></tr>${rows}</table>`
+    + `<div class="dim small" style="margin-top:6px">保留最近 ${esc(doc.sections.events.count)}
+       条（有界，只记状态转换）</div>`;
+}
+
+/* ---- 11 chains ---------------------------------------------------------- */
+function renderChains() {
+  /* Only chains the current readings actually support. Nothing is listed for completeness:
+     a guess dressed as a diagnosis is worse than no diagnosis, because it ends the search. */
+  const chains = [];
+  const pc = section("pc");
+  const input = (pc && pc.input) || {};
+  const perception = section("perception") || {};
+  const counts = perception.counts || {};
+  const board = section("board");
+  const led = board && board.certainty === "observed" ? (board.data.led || null) : null;
+
+  if (pc && pc.certainty === "observed" && input.last_frame_age_s > 3) {
+    chains.push(`<b>没有新帧</b> → 本轮没有画面 → <code>parking_state.json</code> 里的车位会是 `
+      + `<code>UNKNOWN</code>（原因 <code>${esc(input.last_error || "no frames")}</code>）`
+      + ` → 即使板子能拿到文档，灯带也会因为“不是 EMPTY/OCCUPIED”而逐条画黑。`
+      + ` 这条链的每一环都有实测字段支持。`);
+  }
+  if (perception.certainty === "observed" && perception.all_unknown_reason) {
+    chains.push(`<b>文档在发布，但全部车位 UNKNOWN</b>（${esc(perception.all_unknown_reason)}）`
+      + ` → 这不是通信故障：<code>timestamp</code> 是新的、板子能取到文档。`
+      + ` 影响的是“显示什么”，不是“能不能连上”。`);
+  }
+  if (led && led.mode === "dark-unknown") {
+    chains.push(`<b>灯带全黑且拉取正常</b>（fetch=${esc(led.last_fetch)}，`
+      + `${age((led.last_fetch_ok_age_ms || 0) / 1000)}成功过）`
+      + ` → 黑的原因在状态内容，不在链路：${esc(led.blank_reason)}。`);
+  }
+  if (led && led.last_fetch !== "ok" && led.last_fetch !== "never") {
+    chains.push(`<b>灯带拉取失败</b>（${esc(led.last_fetch)}，HTTP ${esc(led.http_code || "—")}）`
+      + ` → 与 PC 侧的感知无关：这条链断在“板子拿不到文档”，`
+      + ` 所以 PC 上看一切都正常，只有灯带是黑的。`);
+  }
+  if (board && board.certainty !== "observed") {
+    chains.push(`<b>板子不可达</b> → 灯带、道闸、地磁、RFID、Beacon 全部无从得知。`
+      + ` 本页此时只报“未知”，不猜。`);
+  }
+  if (!chains.length) {
+    chains.push(doc
+      ? "当前读数没有构成任何已知的故障传导链。"
+      : "诊断数据不可用，无法推断任何传导链。");
+  }
+  $("chains").innerHTML = chains.map(c => `<div class="note small">${c}</div>`).join("");
+}
+
+/* ---- polling ------------------------------------------------------------ */
+/* 2 s matches what the documents can change at; faster would only add load without adding
+   information, and the board is asked at most once a second behind this. */
+load();
+setInterval(load, 2000);
+</script>
