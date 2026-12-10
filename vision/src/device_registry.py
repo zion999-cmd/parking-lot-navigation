@@ -334,8 +334,14 @@ class Resolution:
         return bool(self.host) and self.state in (STATE_VERIFIED, STATE_DISCOVERED, STATE_STALE)
 
     def signature(self) -> tuple:
-        """What a consumer should compare to notice that its cache has gone out of date."""
-        return (self.device_id, self.host, self.generation, self.state)
+        """What a consumer should compare to notice that its cache has gone out of date.
+
+        It carries the admission decision as well as the address, because leaving either out
+        lets a cache survive a change that invalidated it: binding or unbinding changes whether
+        data from this address may be used at all, and that is not visible in host/generation.
+        """
+        return (self.device_id, self.host, self.generation, self.state,
+                self.bound_id, self.allows_business_data)
 
     def __repr__(self) -> str:                                  # pragma: no cover - debugging
         return f"Resolution({self.host!r}, {self.source}, {self.state})"
@@ -385,6 +391,13 @@ class Resolver:
             return Resolution(device.get("host", ""), device.get("source", "registry"), state,
                               device, "", generation=int(device.get("generation") or 0))
 
+        # An address we know nothing provable about. Before offering it, ask who is there: a
+        # candidate that turns out to be a *different* device must not be admitted, and the
+        # only way to tell is to ask. Budgeted, so several consumers converge on one answer.
+        hint = _read_hint()
+        if hint:
+            return self._probe_candidate(hint, "camera-txt", now)
+
         # One known device, but it has gone quiet. Say so - falling through to the hint would
         # hide the only interesting fact ("the board we know about is not answering").
         known = [d for d in devices.values()
@@ -405,6 +418,26 @@ class Resolver:
                           {"host": DEFAULT_HOST, "source": "default"},
                           "the compiled-in candidate address, never verified")
 
+    def _probe_candidate(self, host: str, source: str, now: float) -> Resolution:
+        """Decide what a candidate address may be used for, by asking who answers there."""
+        probe = probe_identity_cached(host, now=now)
+        if probe.get("ok") and probe.get("device_id"):
+            # It answered as a specific device: record it, so the next resolution is cheap and
+            # the identity is available to everyone.
+            try:
+                Writer().note_device(probe["device_id"], host, "http-probe",
+                                     firmware=probe.get("firmware", ""), now=now,
+                                     verified=True)
+            except OSError:
+                pass
+            device = self.registry.devices().get(probe["device_id"]) or {
+                "device_id": probe["device_id"], "host": host, "source": "http-probe"}
+            return Resolution(host, "http-probe", STATE_VERIFIED, device,
+                              "", generation=int(device.get("generation") or 0))
+        return Resolution(host, source, STATE_DISCOVERED,
+                          {"host": host, "source": source},
+                          f"candidate: {probe.get('reason') or 'no identity confirmed'}")
+
     def _resolve_bound(self, bound_id: str, devices: dict, now: float) -> Resolution:
         """Resolve *the bound device*, and nothing else.
 
@@ -422,7 +455,16 @@ class Resolver:
                               device, "", bound_id=bound_id,
                               generation=int(device.get("generation") or 0))
         if state == STATE_STALE:
-            return Resolution(device.get("host", ""), "registry-stale", STATE_STALE, device,
+            host = device.get("host", "")
+            probe = probe_identity_cached(host, now=now) if host else {"ok": False}
+            if probe.get("ok") and probe.get("device_id") and probe["device_id"] != bound_id:
+                # Somebody else has taken the bound device's old address. Their data is not
+                # this installation's data, and their identity is not the one we follow.
+                return Resolution("", "address-taken", STATE_UNKNOWN, device,
+                                  f"{host} now answers as {probe['device_id']}, not the bound "
+                                  f"{bound_id}", bound_id=bound_id,
+                                  generation=int(device.get("generation") or 0))
+            return Resolution(host, "registry-stale", STATE_STALE, device,
                               f"the bound device {bound_id} has not answered for a while",
                               bound_id=bound_id,
                               generation=int(device.get("generation") or 0))
@@ -552,6 +594,55 @@ class Writer:
 # ---------------------------------------------------------------------------
 # identity check over HTTP (works against firmware that cannot reply)
 # ---------------------------------------------------------------------------
+
+#: Identity probes are budgeted per address: several consumers need to know "is the thing at
+#: this address who we think", and none of them may ask per frame. One probe per address per
+#: window, shared, is enough - the answer changes when the address changes, not faster.
+PROBE_BUDGET_S = 30.0
+_probe_cache: Dict[str, tuple] = {}
+_probe_lock = None
+
+
+def _lock():
+    global _probe_lock
+    if _probe_lock is None:
+        import threading
+        _probe_lock = threading.Lock()
+    return _probe_lock
+
+
+def probe_identity_cached(host: str, timeout: float = 2.0,
+                          now: Optional[float] = None) -> dict:
+    """`probe_identity`, at most once per address per PROBE_BUDGET_S.
+
+    Returns the cached answer (including a cached failure - a board that did not answer one
+    second ago is not worth asking again on the next frame, and a burst of consumers all asking
+    at once is exactly the load this avoids).
+
+    Use this from consumers. Use the uncached one when the answer must be fresh - an operator
+    command, or a test.
+    """
+    if not host:
+        return {"ok": False, "device_id": "", "firmware": "", "reason": "no host"}
+    now = now if now is not None else time.time()
+    with _lock():
+        entry = _probe_cache.get(host)
+        if entry is not None and (now - entry[0]) < PROBE_BUDGET_S:
+            return dict(entry[1], cached=True)
+    result = probe_identity(host, timeout=timeout)
+    with _lock():
+        if len(_probe_cache) > 64:
+            # Bounded: an installation that sees many transient addresses must not grow this.
+            for key in sorted(_probe_cache, key=lambda k: _probe_cache[k][0])[:32]:
+                del _probe_cache[key]
+        _probe_cache[host] = (now, result)
+    return dict(result, cached=False)
+
+
+def forget_probe(host: str) -> None:
+    with _lock():
+        _probe_cache.pop(host, None)
+
 
 def probe_identity(host: str, timeout: float = 2.0) -> dict:
     """Ask `host` who it is, over the diagnostics endpoint.

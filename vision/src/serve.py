@@ -417,6 +417,9 @@ TOOL_GROUPS = (
         ("tools/tests/diag_document_test.py", "板子 /api/diag 文档的真实 JSON 解析与语义检查"
                                               "（只查平衡不够）",
          "python3 tools/tests/diag_document_test.py", "C 编译器 + python3", False),
+        ("tools/tests/uri_budget_test.py", "路由注册数与 max_uri_handlers 的静态核对："
+                                           "0.3.0 因此丢了 /api/diag 与 /api/camera-diag",
+         "python3 tools/tests/uri_budget_test.py", "无", False),
     )),
 )
 
@@ -914,10 +917,17 @@ class OverviewSources:
     def rfid(self):
         base = self._board_base()
         if not base:
+            # No trusted address: the presence table must not keep serving the last reading as
+            # if it were current, and the sample has to be re-earned after a re-resolution.
+            if self.presence is not None:
+                self.presence.update(None, signature=self._signature())
             return None
+        signature = self._signature()
         document = _http_json(f"{base}/api/rfid")
         if self.presence is not None:
-            self.presence.update(document)
+            # The signature captured *before* the request: if it changed while this was in
+            # flight, the answer describes the previous device and update() discards it.
+            self.presence.update(document, signature=signature)
         return document
 
 

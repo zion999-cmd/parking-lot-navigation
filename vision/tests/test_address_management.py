@@ -173,7 +173,7 @@ def loopback_beacon(tmp_path):
 
 def test_S1_a_beacon_reply_records_the_device(loopback_beacon):
     beacon, device, path = loopback_beacon
-    beacon._sock.sendto(beacon.payload(), ("127.0.0.1", device.port))
+    beacon.send_to("127.0.0.1", port=device.port)
     time.sleep(0.06)
     recorded = beacon.receive()
     assert recorded, "no reply was received"
@@ -377,7 +377,7 @@ def test_S11_a_beacon_without_replies_leaves_the_consumer_on_the_hint(loopback_b
     """0.2.89 answers nothing. The PC must still work, and must say discovery is limited."""
     beacon, device, path = loopback_beacon
     device.answer = False
-    beacon._sock.sendto(beacon.payload(), ("127.0.0.1", device.port))
+    beacon.send_to("127.0.0.1", port=device.port)
     time.sleep(0.06)
     assert beacon.receive() == []
     assert device_registry.Registry(path).devices() == {}
@@ -733,7 +733,7 @@ def test_the_reply_rate_is_bounded(loopback_beacon):
     """A flood of beacons must not become a flood of replies, and the suppression is visible."""
     beacon, device, _path = loopback_beacon
     for _ in range(5):
-        beacon._sock.sendto(beacon.payload(), ("127.0.0.1", device.port))
+        beacon.send_to("127.0.0.1", port=device.port)
     time.sleep(0.06)
     beacon.receive()
     # The device answers every request; the *board* is the one that rate limits, which the
@@ -981,9 +981,9 @@ def _round_beacon(sandbox, device, request_id=None):
     driver = beacon_module.Beacon(port=0, every=0.05,
                                   registry=device_registry.Writer(),
                                   listen=True, log=lambda *a: None)
-    driver.port = device.port
-    payload = driver.payload(request_id)
-    driver._sock.sendto(payload, ("127.0.0.1", device.port))
+    # send_to is the production path: it sends *and* registers the request, which is what makes
+    # a reply correlatable. Building a payload by hand would not.
+    driver.send_to("127.0.0.1", request_id, port=device.port)
     time.sleep(0.06)
     recorded = driver.receive()
     return driver, recorded
@@ -1030,7 +1030,7 @@ def test_a_reply_to_an_expired_request_is_refused(sandbox):
             driver._pending["expiring"] -= (beacon_module.REQUEST_TTL_S + 5)
             assert not driver.request_is_live("expiring")
             device.override_req = "expiring"
-            driver._sock.sendto(driver.payload("fresh-id"), ("127.0.0.1", device.port))
+            driver.send_to("127.0.0.1", "fresh-id", port=device.port)
             time.sleep(0.06)
             assert driver.receive() == []
             assert driver.uncorrelated >= 1
@@ -1046,7 +1046,7 @@ def test_a_duplicate_reply_is_counted_not_recorded_twice(sandbox):
         driver, recorded = _round_beacon(sandbox, device, request_id="dup-1")
         try:
             assert len(recorded) == 1
-            driver._sock.sendto(driver.payload("dup-1"), ("127.0.0.1", device.port))
+            driver.send_to("127.0.0.1", "dup-1", port=device.port)
             time.sleep(0.06)
             assert driver.receive() == []
             assert driver.duplicates >= 1
@@ -1129,7 +1129,11 @@ def test_the_board_poller_drops_everything_when_the_target_becomes_unknown(sandb
         # A document cached from the bound device.
         poller._document = {"schema": "p0015.diag/1", "led": {}}
         poller._requested_host = "http://10.0.0.5"
-        poller._signature = ("esp32-aaaa1111", "10.0.0.5", 1, "verified")
+        # The signature comes from the real resolution, so this test breaks if the poller's
+        # notion of "the same situation" ever stops covering identity + generation + binding.
+        poller._signature = resolver(sandbox["devices"], now + 1).resolve(now + 1).signature()
+        poller._last_attempt = 1.0
+        poller._fetched_at = now + 1
         assert poller.peek(now + 1)["certainty"] in ("observed", "stale")
 
         # The address generation changes under us.
@@ -1324,7 +1328,9 @@ def test_the_poller_does_not_keep_using_the_old_address_after_a_generation_chang
     try:
         poller._document = {"schema": "p0015.diag/1", "identity": {"device_id": "esp32-aaaa1111"}}
         poller._requested_host = "http://10.0.0.5"
-        poller._signature = ("esp32-aaaa1111", "10.0.0.5", 1, "verified")
+        poller._signature = resolver(sandbox["devices"], now + 1).resolve(now + 1).signature()
+        poller._last_attempt = 1.0
+        poller._fetched_at = now + 1
         # A different device appears at the *same* address: the bound one is untouched, so
         # the poller keeps serving the bound device - which is the correct answer here.
         see(sandbox, "esp32-bbbb2222", "10.0.0.5", now + 2)
@@ -1335,3 +1341,436 @@ def test_the_poller_does_not_keep_using_the_old_address_after_a_generation_chang
         assert set(devices) == {"esp32-aaaa1111", "esp32-bbbb2222"}
     finally:
         poller.stop()
+
+
+# ===========================================================================
+# 收口：准入、连接生命周期、在途响应、资源边界
+# ===========================================================================
+
+# -- 1. an invalid target is not re-admitted by the watchdog throttle ------
+
+def test_the_watchdog_keeps_the_last_verdict_between_ticks():
+    """The defect: the throttled branch returned True, undoing "not valid" on the next pass."""
+    server = CountingStream()
+    state = {"url": f"http://127.0.0.1:{server.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: state["url"], watchdog=60.0)
+        try:
+            base = time.time()
+            assert stream.check_source(now=base) is True, "first check: valid"
+            state["url"] = ""
+            assert stream.check_source(now=base + 61) is False, "no target: not valid"
+            # Every subsequent call *inside* the watchdog window must keep saying so. The old
+            # code returned True here, so the very next iteration accepted the old frames again.
+            for step in range(20):
+                assert stream.check_source(now=base + 61 + step) is False
+            # And after the window it re-checks, still finding nothing.
+            assert stream.check_source(now=base + 200) is False
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_frames_from_an_untrusted_connection_are_not_returned():
+    server = CountingStream()
+    state = {"url": f"http://127.0.0.1:{server.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: state["url"], watchdog=0.0)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+            state["url"] = ""
+            assert stream.check_source() is False
+            # The old socket is still delivering; read() must not hand those frames on.
+            stream._drop_pending()
+            got = []
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                frame = stream.read()
+                if frame is not None:
+                    got.append(frame)
+                time.sleep(0.01)
+            assert got == [], "frames from an untrusted connection reached the caller"
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+# -- 2. B on A's old address is refused ------------------------------------
+
+def test_a_new_device_on_the_bound_address_is_refused(sandbox):
+    """A is bound and stale; B answers on A's old address. B's data is not A's data."""
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+
+    probe_answers = {"10.0.0.5": {"ok": True, "device_id": "esp32-bbbb2222",
+                                  "firmware": "0.3.2", "reason": ""}}
+    original = device_registry.probe_identity
+    device_registry.probe_identity = lambda host, timeout=2.0: probe_answers.get(
+        host, {"ok": False, "device_id": "", "firmware": "", "reason": "no answer"})
+    device_registry.forget_probe("10.0.0.5")
+    try:
+        late = now + device_registry.STALE_AFTER_S + 60
+        resolution = resolver(sandbox["devices"], late).resolve(late)
+        assert resolution.state == device_registry.STATE_UNKNOWN
+        assert resolution.host == "", "do not keep offering an address somebody else took"
+        assert not resolution.allows_business_data
+        assert "esp32-bbbb2222" in resolution.reason
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.5")
+
+
+# -- 3/4. switching, and late frames from the old connection ---------------
+
+def test_a_frame_decoded_after_the_switch_cannot_enter_the_new_queue():
+    """The epoch check: a decode in flight from the old socket must be refused at enqueue."""
+    old = CountingStream()
+    try:
+        stream = camera.MjpegHttpReader(f"http://127.0.0.1:{old.port}/stream",
+                                        timeout=1.0, resolver=lambda: "")
+        try:
+            with stream._lock:
+                epoch_before = stream._epoch
+            stream.force_reconnect("http://127.0.0.1:9/stream")
+            with stream._lock:
+                assert stream._epoch == epoch_before + 1
+                # Simulate the pump finishing a decode that started before the switch.
+                stream._pending.append((epoch_before, "stale-frame"))
+                stream._pending.append((stream._epoch, "new-frame"))
+            assert stream.read() == "new-frame", "the stale epoch must be skipped, not returned"
+            assert stream._frames_from_stale >= 1
+        finally:
+            stream.close()
+    finally:
+        old.close()
+
+
+# -- 5. in-flight responses after a generation change ----------------------
+
+def test_an_in_flight_magnetometer_response_is_not_admitted_after_a_switch(monkeypatch):
+    """A response that arrives after the generation changed describes the previous device."""
+    import urllib.request as ureq
+    payload = json.dumps({"sensors": [{"ch": 0, "reads": 1, "ok": True, "x": 1, "y": 2, "z": 3,
+                                       "ut_per_lsb": 0.1, "field_ut": 40.0}]}).encode()
+
+    class Response:
+        def read(self, _n=None):
+            return payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    gate = {"open": threading.Event()}
+
+    def slow_urlopen(url, timeout=None):
+        gate["open"].wait(5)
+        return Response()
+
+    monkeypatch.setattr(ureq, "urlopen", slow_urlopen)
+    current = {"sig": ("esp32-aaaa1111", "10.0.0.5", 1, "verified", "esp32-aaaa1111", True)}
+    poller = mag_baseline.MagPoller("/api/mag", rate_hz=20, timeout=1.0,
+                                    resolver=lambda: "http://10.0.0.5",
+                                    signature=lambda: current["sig"])
+    poller.start()
+    try:
+        time.sleep(0.15)                       # the request is now in flight
+        current["sig"] = ("esp32-aaaa1111", "10.0.0.9", 2, "verified", "esp32-aaaa1111", True)
+        poller._check_source()                 # the cache is cleared for the new generation
+        gate["open"].set()                     # the old response arrives
+        deadline = time.time() + 3
+        while time.time() < deadline and poller.stale_responses == 0:
+            time.sleep(0.02)
+        assert poller.stale_responses >= 1, "the old response was admitted"
+        assert poller._readings == {}, "and it must not be in the cache"
+    finally:
+        poller.stop()
+        poller.join(timeout=2)
+
+
+def test_a_rebooted_board_restarting_its_counters_is_not_a_duplicate(sandbox):
+    """Same address, new generation, `reads` back at 1: a fresh sample, not a repeat."""
+    import urllib.request as ureq
+    documents = {"sensors": [{"ch": 0, "reads": 1, "ok": True, "x": 1, "y": 2, "z": 3,
+                              "ut_per_lsb": 0.1, "field_ut": 40.0}]}
+    body = json.dumps(documents).encode()
+
+    class Response:
+        def read(self, _n=None):
+            return body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    original = ureq.urlopen
+    ureq.urlopen = lambda url, timeout=None: Response()
+    current = {"sig": ("esp32-aaaa1111", "10.0.0.5", 1, "verified", "esp32-aaaa1111", True)}
+    poller = mag_baseline.MagPoller("/api/mag", rate_hz=20, timeout=1.0,
+                                    resolver=lambda: "http://10.0.0.5",
+                                    signature=lambda: current["sig"])
+    try:
+        # A previous, much larger counter, as if the board had been running for hours.
+        poller._readings = {0: {"reads": 9000, "t": time.time(), "ok": True}}
+        poller._source_signature = current["sig"]
+        poller.run_once_for_test() if hasattr(poller, "run_once_for_test") else None
+        # Simulate the reboot: generation bumps, counter restarts.
+        current["sig"] = ("esp32-aaaa1111", "10.0.0.5", 2, "verified", "esp32-aaaa1111", True)
+        poller._check_source()
+        assert poller._readings == {}
+        # Now one poll: reads=1 must be stored, not treated as a duplicate of 9000.
+        poller.start()
+        deadline = time.time() + 3
+        while time.time() < deadline and not poller._readings:
+            time.sleep(0.02)
+        assert poller._readings.get(0, {}).get("reads") == 1, poller._readings
+    finally:
+        poller.stop()
+        poller.join(timeout=2)
+        ureq.urlopen = original
+
+
+def test_the_board_poller_rejects_a_document_from_the_wrong_device(monkeypatch):
+    """A response that names another device_id must not be adopted."""
+    poller = diagnostics.BoardPoller("http://10.0.0.5", timeout=0.5)
+    poller._expected_device_id = "esp32-aaaa1111"
+    document = {"schema": "p0015.diag/1", "source": "board",
+                "identity": {"device_id": "esp32-bbbb2222"},
+                "server": {}, "beacon": {}, "camera": {}, "led": {}, "gate": {},
+                "rfid": {}, "mag": {}}
+    body = json.dumps(document).encode()
+
+    class Response:
+        def read(self, _n=None):
+            return body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request as ureq
+    monkeypatch.setattr(ureq, "urlopen", lambda url, timeout=None: Response())
+    poller._fetch("http://10.0.0.5", time.time())
+    assert poller._document is None, "a document from another device was adopted"
+    assert "answers as esp32-bbbb2222" in poller._error
+    poller.stop()
+
+
+# -- 6. binding changes invalidate caches ----------------------------------
+
+def test_unbinding_changes_the_signature_and_clears_consumer_caches(sandbox):
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    bind(sandbox, "esp32-aaaa1111")
+    before = resolver(sandbox["devices"]).resolve()
+    assert before.allows_business_data
+
+    os.unlink(sandbox["target"])
+    after = resolver(sandbox["devices"]).resolve()
+    assert after.signature() != before.signature(), \
+        "the signature must change when the binding does, or caches survive it"
+    assert not after.allows_business_data
+
+
+# -- 7. the diagnostics follow the real connection -------------------------
+
+class UrlKeepingReader:
+    """Stands in for the reader: the diagnostics must read the current url, not a stale one."""
+
+    def __init__(self):
+        self.stats = camera.StreamStats()
+        self.stats.url = "http://10.0.0.5/stream"
+        self.stats.connected = True
+        self.stats.last_frame_url = "http://10.0.0.5/stream"
+        self.stats.last_frame_at = time.time()
+
+    def fps(self):
+        return 25.0
+
+    def switch(self, url):
+        self.stats.url = url
+        self.stats.last_frame_url = url
+
+
+def test_the_diagnostics_report_the_address_actually_connected():
+    """The defect: main.py read `stats.url`, which did not exist, so it never updated."""
+    import runtime_diag
+    reader = UrlKeepingReader()
+    diag = runtime_diag.RuntimeDiagnostics(None, "http://10.0.0.5/stream",
+                                          "http://10.0.0.5/stream", "mjpeg-http")
+    diag.note_connection(reader.stats)
+    first = diag.document(reader.stats)["input"]
+    assert first["target_url"] == "http://10.0.0.5/stream"
+    assert first["connected_url"] == "http://10.0.0.5/stream"
+    assert first["last_frame_url"] == "http://10.0.0.5/stream"
+
+    reader.switch("http://10.0.0.9/stream")
+    diag.note_connection(reader.stats)
+    moved = diag.document(reader.stats)["input"]
+    assert moved["target_url"] == "http://10.0.0.9/stream"
+    assert moved["connected_url"] == "http://10.0.0.9/stream", \
+        "source_effective must follow the connection, not the launch arguments"
+    assert moved["last_frame_url"] == "http://10.0.0.9/stream"
+
+
+def test_the_stream_stats_carry_the_url_they_are_reading():
+    stats = camera.StreamStats()
+    assert hasattr(stats, "url"), "main.py reads stats.url; it has to exist"
+    assert hasattr(stats, "last_frame_url")
+
+
+# -- 8. beacon resources stay bounded --------------------------------------
+
+def test_beacon_request_records_do_not_grow_without_bound():
+    import beacon as beacon_module
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(None), listen=False,
+                                  log=lambda *a: None)
+    try:
+        # A long run: every round sends one request, and aged-out records are reaped as it goes.
+        for i in range(500):
+            stamp = beacon_module._monotonic() - (i * 0.5)
+            driver._pending[f"req-{i}"] = stamp
+            driver._seen_replies[(f"esp32-x", f"req-{i}")] = stamp
+            driver._remember_request(f"round-{i}")
+        assert len(driver._pending) <= beacon_module.MAX_PENDING
+        assert len(driver._seen_replies) <= beacon_module.MAX_PENDING, \
+            "the dedupe set must be reaped with the requests"
+        
+        # Reaping runs against the clock at each round, so an entry exactly on the boundary can
+        # survive one more round. What must not survive is anything meaningfully older: that would
+        # be unbounded growth, which is the thing under test.
+        horizon = beacon_module._monotonic() - 2 * beacon_module.REQUEST_TTL_S
+        stale = [key for key, sent in driver._pending.items() if sent < horizon]
+        assert stale == [], stale[:5]
+        orphan = [key for key, stamp in driver._seen_replies.items() if stamp < horizon]
+        assert orphan == [], orphan[:5]
+    finally:
+        driver.close()
+
+
+def test_a_request_that_never_left_the_host_does_not_solicit_a_reply():
+    import beacon as beacon_module
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(None), listen=False,
+                                  log=lambda *a: None)
+    try:
+        # Nothing was sent, so nothing is pending and no reply can correlate.
+        driver.payload("never-sent")
+        assert driver.request_is_live("never-sent") is False
+        # A send that fails leaves it unregistered too: closed socket, unroutable port.
+        driver._sock.close()
+        assert driver.send_to("127.0.0.1", "also-never", port=1) is False
+        assert driver.request_is_live("also-never") is False
+    finally:
+        driver.close()
+
+
+def test_request_validity_uses_a_monotonic_clock(monkeypatch):
+    import beacon as beacon_module
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(None), listen=False,
+                                  log=lambda *a: None)
+    try:
+        driver._remember_request("m-1")
+        assert driver.request_is_live("m-1")
+        # A wall-clock jump must not expire it: the window is a duration.
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + 3600)
+        assert driver.request_is_live("m-1"), "a wall-clock jump collapsed the window"
+        # But a monotonic one does.
+        assert not driver.request_is_live("m-1", now=beacon_module._monotonic()
+                                          + beacon_module.REQUEST_TTL_S + 1)
+    finally:
+        driver.close()
+
+
+def test_both_camera_backends_can_be_constructed(tmp_path):
+    """A local path and an HTTP url both build, and both report the url they are reading.
+
+    Inserting `stats.url` into one constructor and not the other is the kind of edit that only
+    shows up on the machine that uses the other backend - which, here, is the live one.
+    """
+    still = tmp_path / "frame.jpg"
+    still.write_bytes(_jpeg())
+    local = camera.OpenCvVideoCapture(str(still))
+    try:
+        assert local.stats.url == str(still)
+    finally:
+        local.close()
+
+    server = CountingStream()
+    try:
+        remote = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream", timeout=1.0)
+        try:
+            assert remote.stats.url == f"http://127.0.0.1:{server.port}/stream"
+        finally:
+            remote.close()
+    finally:
+        server.close()
+
+
+def test_the_pump_never_dereferences_the_response_after_taking_the_lock():
+    """A threading race, guarded at the level it can be guarded.
+
+    `force_reconnect()` closes the response from the caller's thread. The pump used to snapshot
+    the epoch under the lock and then read `self._resp` afterwards, so a switch landing in
+    between crashed the pump with "AttributeError: 'NoneType' object has no attribute 'read'" -
+    which on the live stack put vision into a restart cycle on every address change.
+
+    Timing a microsecond-wide window in a test is not reliable, so the invariant is asserted
+    directly against the shipped source: the response must be taken under the same lock as the
+    epoch, and only that local reference may be read.
+    """
+    import inspect
+    for method in (camera.MjpegHttpReader._pump, camera.MjpegHttpReader._pump_once):
+        source = inspect.getsource(method)
+        assert "resp = self._resp" in source, \
+            f"{method.__name__} must take a local reference under the lock"
+        assert "self._resp.read(" not in source, \
+            f"{method.__name__} still dereferences self._resp after the lock"
+
+
+def test_an_address_switch_mid_stream_leaves_the_reader_alive():
+    """Smoke test: hammering switches while frames are consumed must not raise."""
+    server = CountingStream()
+    errors = []
+    original_hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args)
+    stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
+                                    timeout=1.0, reconnect_delay=0.02, resolver=lambda: "")
+    try:
+        def hammer():
+            for i in range(60):
+                stream.force_reconnect("http://127.0.0.1:9/stream")
+                stream.force_reconnect(f"http://127.0.0.1:{server.port}/stream")
+                time.sleep(0.01)
+
+        thread = threading.Thread(target=hammer, daemon=True)
+        thread.start()
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            stream.read()
+            time.sleep(0.005)
+        thread.join(timeout=5)
+    finally:
+        threading.excepthook = original_hook
+        stream.close()
+        server.close()
+    assert [e for e in errors if e.exc_type is not None] == [], errors[:1]
+
+

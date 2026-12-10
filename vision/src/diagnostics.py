@@ -136,7 +136,8 @@ class BoardPoller:
         self.timeout = timeout
         self._resolve = resolve
         self._resolutions = resolutions
-        self._signature = None             # (device_id, host, generation, state)
+        self._signature = None             # (device_id, host, generation, state, bound, admitted)
+        self._expected_device_id = ""      # who the response must claim to be
         self.refused_reason = ""
         self._observer = observer          # told about every attempt, for the event log
         self._lock = threading.Lock()
@@ -172,6 +173,7 @@ class BoardPoller:
             resolution = self.resolution()
             if resolution is None:
                 return ""
+            self._expected_device_id = resolution.device_id
             signature = resolution.signature()
             if self._signature is not None and signature != self._signature:
                 # Identity, address or generation changed: the cached document belongs to the
@@ -189,6 +191,9 @@ class BoardPoller:
                 return ""
             return resolution.url or ""
         if self._resolve is not None:
+            # A bare host resolver carries no identity, so there is nothing to check the
+            # response against. Clear any expectation left over from a previous mode.
+            self._expected_device_id = ""
             try:
                 fresh = (self._resolve() or "").rstrip("/")
             except Exception:                        # noqa: BLE001 - discovery must not raise here
@@ -325,6 +330,27 @@ class BoardPoller:
             invalid = f"{type(exc).__name__}: {exc}"
 
         if document is not None:
+            # Whose document is this? A response that names a different device_id than the one
+            # we resolved must not be adopted: the address may be reachable and answering, but
+            # answering *as somebody else*.
+            expected = getattr(self, "_expected_device_id", "")
+            actual = ""
+            identity = document.get("identity")
+            if isinstance(identity, dict):
+                actual = identity.get("device_id") or ""
+            if expected and actual and actual != expected:
+                self._document = None
+                self._requested_host = ""
+                self._signature = None
+                self._invalid = ""
+                self._failed_at = now
+                self._error = (f"{host} answers as {actual}, not the expected {expected}")
+                self._observe(host, None, self._error, "")
+                return
+            if expected and not actual:
+                # No identity in the document: firmware older than /api/diag's identity
+                # section. Usable, but must not claim to be the bound device.
+                self.refused_reason = "the board reports no device_id (older firmware)"
             self._document = document
             self._requested_host = host
             self._fetched_at = now
@@ -338,6 +364,9 @@ class BoardPoller:
             self._error = error
             self._invalid = invalid
 
+        self._observe(host, document, error, invalid)
+
+    def _observe(self, host, document, error: str, invalid: str) -> None:
         if self._observer is not None:
             try:
                 self._observer(self._observation(host, document, error, invalid))

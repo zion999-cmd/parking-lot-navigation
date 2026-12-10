@@ -78,6 +78,7 @@ class MagPoller(threading.Thread):
         self._scales = {}
         self._source_signature = None
         self.generation_resets = 0
+        self.stale_responses = 0
 
     def current_url(self) -> str:
         """The URL for this poll, with the base re-resolved when a resolver was supplied."""
@@ -122,6 +123,7 @@ class MagPoller(threading.Thread):
     def run(self):
         while not self._stop.is_set():
             self._check_source()
+            started_signature = self._source_signature
             url = self.current_url()
             if not url:
                 # Nothing to trust: do not poll a guess. The readings go stale by
@@ -138,6 +140,14 @@ class MagPoller(threading.Thread):
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 self._stop.wait(self.period)
                 continue
+            # The response belongs to the generation the request was made in. If the target
+            # changed while the request was in flight, the answer describes the previous
+            # device and must not enter the new cache.
+            if self.signature is not None and started_signature != self._source_signature:
+                self.stale_responses += 1
+                self._stop.wait(self.period)
+                continue
+
             now = time.time()
             with self._lock:
                 self._last_error = None

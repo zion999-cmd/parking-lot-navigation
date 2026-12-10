@@ -969,9 +969,7 @@ def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
     if diag is not None:
         # The reader owns "where we are actually reading from"; the diagnostics must report
         # that, not the string the process was launched with.
-        current = getattr(stats, "url", "") if stats is not None else ""
-        if current:
-            diag.note_source(str(current))
+        diag.note_connection(stats)
         diag.note_iteration(got_new_frame)
         if not got_new_frame:
             diag.note_input_error(f"no new frame; re-analysing the cached one "
@@ -1559,19 +1557,28 @@ def main() -> int:
                         print(f"  could not reload {args.config}: {exc}", file=sys.stderr)
 
             # Ask, before reading, whether the input is still the one we should be reading.
-            # A board that changes address while its old stream keeps flowing would otherwise
-            # never reconnects, and the loop would keep analysing the old picture.
+            # A board that changes address while its old stream keeps flowing would otherwise never
+            # reconnects, and the loop would keep analysing the old picture.
             if cam is not None and not use_still and hasattr(cam, "check_source"):
                 if not cam.check_source():
-                    # Nothing trustworthy to read: count a cached pass (no new frame) and do
-                    # not pretend this iteration analysed anything.
-                    fresh = None
-                    got_new_frame = False
-                    if diag is not None:
-                        diag.note_iteration(False)
-                        diag.note_input_error(cam.stats.last_switch_reason
-                                              or "no usable camera address")
-                        diag.publish(cam.stats)
+                    # Nothing trustworthy to read. Publishing must NOT be skipped: the bay states have
+                    # to go UNKNOWN, the strip has to learn that, and the navigation lifecycle has to see
+                    # it. An earlier version `continue`d here, so the state document simply went stale
+                    # and every consumer had to infer the failure from a timestamp.
+                    reason_now = cam.stats.last_switch_reason or "no usable camera address"
+                    forced = write_state(args, {}, spots, have_reference,
+                                         STALE_AFTER_S + 1.0, state_written[0],
+                                         vehicle_doc=None, last_key=state_written[1])
+                    if forced is not None:
+                        state_written[0], state_written[1] = forced
+                    record_diagnostics(
+                        diag, event_log,
+                        got_new_frame=False,
+                        stall=STALE_AFTER_S + 1.0,
+                        wrote=forced,
+                        publish_error=f"input not trusted: {reason_now}",
+                        stats=cam.stats,
+                    )
                     if args.headless:
                         time.sleep(0.05)
                     continue

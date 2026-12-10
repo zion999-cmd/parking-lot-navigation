@@ -57,6 +57,11 @@ import time
 MAGIC = "PARKINGLOT/1"
 REPLY_TAG = " REPLY"
 
+
+def _monotonic() -> float:
+    """A clock for validity windows: durations must not move with the wall clock."""
+    return time.monotonic()
+
 #: How long a request id stays acceptable. A reply that arrives after this is not evidence that
 #: the device is there *now*, and accepting it would let a delayed or replayed packet refresh a
 #: record. Two beacon periods plus slack.
@@ -253,7 +258,7 @@ class Beacon:
         self.last_request_id = ""
         self.uncorrelated = 0                  # replies refused for bad or stale request ids
         self.duplicates = 0
-        self._seen_replies = set()
+        self._seen_replies = {}                # (device_id, request_id) -> monotonic stamp
 
         reg = _import_registry()
         self.registry_module = reg
@@ -333,8 +338,9 @@ class Beacon:
         request_id = request_id or self.last_request_id or (
             f"{int(time.time()*1000):x}-{self.rounds:x}")
         if request_id:
+            # Not remembered yet: a request that never leaves the host is not evidence that a
+            # reply was solicited. send_round() registers it only after a send succeeds.
             self.last_request_id = request_id
-            self._remember_request(request_id)
         table = ports()
         return (MAGIC + " " + json.dumps({
             "host": host,                    # for a human reading the log; the source decides
@@ -347,21 +353,46 @@ class Beacon:
     # -- request correlation ------------------------------------------------
 
     def _remember_request(self, request_id: str) -> None:
-        now = time.time()
+        """Register a request that was actually put on the wire, and reap the expired ones.
+
+        Monotonic time: the validity window is a duration, and a wall-clock jump would either
+        extend it (accepting a stale reply) or collapse it (rejecting a live one).
+        """
+        now = _monotonic()
         self._pending[request_id] = now
+        # Both records live and die together: a dedupe entry for a request nobody can send any
+        # more is just memory, and a request whose replies were forgotten could be replayed.
+        self._seen_replies = {key: stamp for key, stamp in self._seen_replies.items()
+                              if (now - stamp) <= REQUEST_TTL_S}
         if len(self._pending) > MAX_PENDING:
             for key in sorted(self._pending, key=lambda k: self._pending[k])[:-MAX_PENDING]:
                 del self._pending[key]
+                self._seen_replies = {k: v for k, v in self._seen_replies.items() if k[1] != key}
 
     def request_is_live(self, request_id: str, now: Optional[float] = None) -> bool:
         """Whether this request id is one we sent and have not yet aged out."""
         if not request_id:
             return False
-        now = now if now is not None else time.time()
+        now = now if now is not None else _monotonic()
         sent_at = self._pending.get(request_id)
         if sent_at is None:
             return False
         return (now - sent_at) <= REQUEST_TTL_S
+
+    def send_to(self, target: str, request_id: Optional[str] = None, port: Optional[int] = None) -> bool:
+        """Send one request to one address and register it. The unit the tests drive."""
+        request_id = request_id or f"{int(time.time()*1000):x}-{self.rounds:x}"
+        data = self.payload(request_id)
+        try:
+            self._sock.sendto(data, (target, port or self.port))
+        except OSError:
+            self.send_errors += 1
+            return False
+        self.sent += 1
+        self.rounds += 1
+        self.last_targets = [target]
+        self._remember_request(request_id)
+        return True
 
     def send_round(self, request_id: Optional[str] = None) -> int:
         request_id = request_id or f"{int(time.time()*1000):x}-{self.rounds:x}"
@@ -375,6 +406,9 @@ class Beacon:
                 self.sent += 1
             except OSError:
                 self.send_errors += 1
+        if sent:
+            # Registered only now: if nothing was sent, no reply can legitimately correlate.
+            self._remember_request(request_id)
         self.rounds += 1
         return sent
 
@@ -408,7 +442,7 @@ class Beacon:
             if seen_key in self._seen_replies:
                 self.duplicates += 1
                 continue
-            self._seen_replies.add(seen_key)
+            self._seen_replies[seen_key] = _monotonic()
             self.replies += 1
             self._last_reply_at = time.time()
             record = self.writer.note_device(

@@ -56,9 +56,31 @@ class Presence:
         self.reader_ok = True
         self.health_note = ""
         self.previous_ports = None
+        self.signature = None
+        self.generation_resets = 0
 
-    def update(self, document, now=None):
+    def update(self, document, now=None, signature=None):
+        """Fold one /api/rfid document into the presence table.
+
+        `signature` is the target's identity+generation. When it changes, the table is cleared:
+        the tags it lists belonged to the device we were talking to a moment ago, and a board
+        that restarted begins its counters at zero - which the frame-counter health gate would
+        otherwise read as "the reader has stalled".
+        """
         now = time.time() if now is None else now
+        if signature is not None:
+            if self.signature is None:
+                self.signature = signature
+            elif signature != self.signature:
+                self.signature = signature
+                self.tags = {}
+                self.last_progress = None
+                self.last_frames = None
+                self.last_polls = None
+                self.previous_ports = None
+                self.reader_ok = True
+                self.health_note = ""
+                self.generation_resets += 1
         if document is None:
             self.reader_ok = False
             self.health_note = "/api/rfid did not answer"

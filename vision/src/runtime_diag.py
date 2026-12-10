@@ -121,6 +121,8 @@ class RuntimeDiagnostics:
         self.last_new_frame_analyzed_at = 0.0
 
         self.last_error = ""
+        self.connected_url = ""
+        self.last_frame_url = ""
 
         # Two independent write paths, deliberately not sharing a variable.
         #
@@ -149,6 +151,24 @@ class RuntimeDiagnostics:
             self.last_new_frame_analyzed_at = self.last_analyzed_at
         else:
             self.cached_frames += 1
+
+    def note_connection(self, stats) -> None:
+        """Record the three addresses separately: asked, connected, last framed.
+
+        They diverge exactly when it matters - a switch has been decided but the new socket is
+        not up yet, or the old socket is still delivering while the target has moved. Reporting
+        one number for all three hid that.
+        """
+        if stats is None:
+            return
+        asked = getattr(stats, "url", "") or ""
+        if asked:
+            self.source_effective = str(asked)
+        self.connected_url = str(getattr(stats, "url", "") or "") if getattr(
+            stats, "connected", False) else ""
+        framed = getattr(stats, "last_frame_url", "") or ""
+        if framed:
+            self.last_frame_url = str(framed)
 
     def note_source(self, url: str) -> None:
         """Keep `source_effective` current.
@@ -211,6 +231,11 @@ class RuntimeDiagnostics:
                     now, getattr(stats, "last_reconnect_at", 0.0)) if stats else None,
                 "last_disconnect_reason": getattr(stats, "last_disconnect_reason", "") if stats else "",
                 "receive_fps": round(stats.fps(), 2) if stats else None,
+                # Three different questions, three fields.
+                "target_url": self.source_effective,        # what we are asking for
+                "connected_url": self.connected_url,        # what the socket is actually on
+                "last_frame_url": self.last_frame_url,      # where the last decoded frame came from
+                "frames_from_stale_connection": getattr(stats, "source_switches", 0),
                 "last_error": self.last_error,
             },
             "analysis": {

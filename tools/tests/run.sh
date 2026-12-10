@@ -43,6 +43,7 @@ rc=0
 "$OUT/diag_json_test" || rc=1
 "$OUT/led_diag_state_test" || rc=1
 DIAG_FIXTURE="$OUT/diag_fixture" python3 "$HERE/diag_document_test.py" || rc=1
+python3 "$HERE/uri_budget_test.py" || rc=1
 python3 "$HERE/ota_manifest_test.py" || rc=1
 rm -rf "$OUT"
 exit $rc

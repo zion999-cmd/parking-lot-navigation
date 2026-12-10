@@ -853,7 +853,6 @@ static void led_task(void *arg)
             led_diag_begin(NULL, NULL);
             led_diag_output(LED_MODE_STALE, 0, 0, 0, 0, 0);
             led_diag_end();
-            led_diag_end();
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -948,6 +947,10 @@ static void led_task(void *arg)
              * The mode now follows the frame that was actually sent.
              */
             led_diag_output(LED_MODE_STALE, 0, 0, 0, 0, 0);
+            /* The pass ends here whether it succeeded or failed. A stage left "in flight"
+             * forever means the snapshot never advances - which is exactly what the board
+             * showed before this line existed: mode changed, stages frozen at the last success. */
+            led_diag_end();
             if (!is_dark) {
                 frame_all_dark();
                 led_show();

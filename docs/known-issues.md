@@ -213,6 +213,18 @@ P0011 / P0013 的**手机端**验收清单还没走：
 
 ---
 
+## 8a-3. 0.3.2 的三个现场缺陷（**已修，真机发现**）
+
+1. **失败分支漏了 `led_diag_state_end()`**（Wi-Fi 断分支还重复两次）→ 板上 `in_flight` 永远 `true`，
+   pipeline 冻结在最后一次成功，`http: ok` 与"取不到文档"同时成立。0.3.3 修。
+2. **`force_reconnect()` 与 pump 的竞态** → `AttributeError: 'NoneType' object has no attribute 'read'`，
+   vision 每次换地址都崩溃重启。改为锁内取局部 `resp` 引用。
+3. **`stats.url` 不存在** → `source_effective` 从来没有被更新过（`main.py` 读一个不存在的字段）。
+
+⚠️ 三条都是**只有真机能发现**的类型：主机测试测的是逻辑，不是线程与路由表。
+
+---
+
 ## 8a. 0.3.0 的两个现场缺陷（**已修，真机发现**）
 
 1. **`max_uri_handlers = 8` 但注册了 9 个路由** —— 最后两个（`/api/camera-diag`、`/api/diag`）

@@ -363,6 +363,82 @@ baseline / 标定 / 业务配置 | **永不清理** | — |
 
 ---
 
+## 10c. 收口（业务准入与连接生命周期）
+
+### 准入在生产者里生效
+
+| 判断 | 谁用 | 效果 |
+|---|---|---|
+`allows_probe` | Resolver 内部、候选探测 | 值得发一次 HTTP（verified / discovered / stale）|
+`allows_business_data` | 各消费者 | 只有 **verified 且是绑定设备** 的数据可以当成本场地的数据 |
+
+`Resolver._resolve_bound()` 在绑定设备 `stale` 时会**探测**地址：若那里换成了别的设备
+（`device_id` 不符），返回 `address-taken` 且**不给地址**——"B 占了 A 的旧地址"从此不是"A 换了地址"。
+
+候选地址（`camera-txt` / 编译期默认）会先过 `probe_identity_cached()`（每地址 30 秒一次，有界缓存），
+确认身份后落成 `http-probe` 记录；确认不了就只是 `discovered`，不能当业务数据。
+
+### MJPEG 生命周期
+
+- `check_source()` 的节流分支**返回上一次的结论**，不再默认 `True`（旧代码会让"无效"在下一拍被翻回来）。
+- 无有效目标时 `read()` 直接返回 `None` 并清空队列；入队侧也拒绝（`_last_valid` 为假时）。
+- **epoch**：每次 `force_reconnect()` 在同一把锁里递增；帧以 `(epoch, frame)` 入队，
+  `read()` 丢弃旧 epoch。旧连接在途的解码因此进不了新队列。
+- pump 在锁内取 `resp` 局部引用，`force_reconnect` 从别的线程关掉响应不会再让 pump 崩
+  （现场发生过：`AttributeError: 'NoneType' object has no attribute 'read'`，vision 进入重启循环）。
+- 无有效输入时**仍发布** `UNKNOWN` 状态（`write_state(stall=STALE_AFTER_S+1)`）并写诊断，
+  不再 `continue` 跳过 —— 灯带与导航因此能正常进入失效链路。
+
+### 代次
+
+`Resolution.signature()` = `(device_id, host, generation, state, bound_id, allows_business_data)`；
+绑定/解绑会改变它。缓存在签名变化时清理：
+
+| 缓存 | 动作 |
+|---|---|
+`BoardPoller._document` | 丢弃；并核对响应里的 `identity.device_id` 是否等于解析出的身份 |
+`MagPoller._readings` | 清空（`_scales` 保留）；请求开始与响应接纳各核对一次代次，在途响应计入 `stale_responses` |
+`rfid_presence.Presence.tags` | 清空并重置帧计数门限（同一地址重启后计数器归零不会被当成"重复"）|
+`MjpegHttpReader._pending` | 按 epoch 丢弃 |
+
+### 诊断里的三个地址
+
+`/api/diag` 的 `pc.input`：`target_url`（在问谁）/ `connected_url`（socket 在哪）/ `last_frame_url`
+（最后一帧从哪来）。三者分开才有意义——切换已决定但还没连上时，它们本来就不同。
+
+### 真机验收（0.3.3，`192.168.3.118`）
+
+| 项目 | 结果 |
+|---|---|
+固件 | **0.3.3**，`sha256 2431ef76ef3b5b69ce7cf693c71984ebec0a59a0973d9068ea2df0b04fbbda30`，经 OTA 刷入 |
+双向发现 | ✅ `run/devices.json`: `esp32-14c19f28a1c8 @ 192.168.3.118, fw 0.3.3`；`beacon.replies` 持续增长 |
+身份确认 | ✅ 板子与 PC `address` 分区的 `device_id` 一致，`state=verified` |
+地址变化 + 恢复 | ✅ 记录指向不可达地址 → `target_url` 变、`connected_url` 空、`last_frame_url` 保留、48 车位 `UNKNOWN` 且**状态文档仍在发布**（age 0.88 s）；写回真实地址后帧恢复，**PID 54766 未变** |
+断开语义 | ✅ 期间 `reconnects` 未增长（没有 socket 可开），`frames_from_stale_connection` 反映切换 |
+LED 链 A（文档正常但全 UNKNOWN） | ✅ `mode=dark-unknown`、`status=ok`、`pipeline` 四阶段 `ok`、`bays.unknown=48`、`rmt.ok=1` |
+LED 链 B（板子取不到文档） | ✅ `mode=dark-stale`、`status=stale`、**`pipeline.http=failed` 且其余 `not-reached`**、`last_http_ok_age_ms` 14→18→22 s；恢复后 `business/ok` |
+诊断一致性 | ✅ 板子 29.1 fps / PC 接收 24.1 fps；48 车位 47 空 1 占两边一致；地磁 `ok` 4 通道；`in_flight=false` |
+
+**真机发现并修掉的三个固件/PC 缺陷**（都是这一轮才暴露的）：
+
+1. `led.c` 的失败分支**没有调用 `led_diag_state_end()`**（Wi-Fi 断分支还重复调了两次），
+   于是板上 `in_flight` 永远 `true`、pipeline 冻结在最后一次成功 —— 正是我上一轮加的这个字段在现场露馅。
+   → 补上并去掉重复（0.3.3）。
+2. `force_reconnect()` 与 pump 线程的竞态：pump 在锁外解引用 `self._resp`，被判空后崩溃，
+   现场表现是 **vision 每换一次地址就重启一次**。→ 锁内取局部引用。
+3. `stats.url` 之前根本不存在（`main.py` 读它），`source_effective` 因此从未更新过。→ 加字段并维护它。
+
+### 仍未验证
+
+- **真实 DHCP 换地址**：需要 Owner 在路由器上操作；本轮用"记录指向不可达地址"验证了同一条链路，
+  但按 §7 要求，**手工改 generation/地址不作为真实换 IP 的证据**。
+- **热点/访客网络广播转发**：需要换网络。
+- **ESP32 内存**：`/api/diag` 不暴露 heap，需要 USB 串口日志。
+- **两台同类设备的真机歧义**：只有一块板子。
+- **物理断电重启**：需要 Owner 拔电。
+
+---
+
 ## 11. 未验证（HARDWARE BLOCKED）
 
 | 项目 | 状态 |

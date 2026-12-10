@@ -91,6 +91,11 @@ class StreamStats:
     source_switches: int = 0         # times the URL was replaced by a re-resolution
     last_switch_reason: str = ""     # why the URL changed (or why a switch was refused)
     frames_discarded_on_switch: int = 0   # queued frames dropped because they were the old input
+    # Where we are asking / where the last decoded frame actually came from. The diagnostics
+    # need both, and the first version read a `stats.url` that did not exist, so
+    # source_effective silently stayed at whatever the process was launched with.
+    url: str = ""
+    last_frame_url: str = ""
 
     def fps(self) -> float:
         dt = max(time.time() - self.started_at, 1e-6)
@@ -120,6 +125,7 @@ class OpenCvVideoCapture:
     def __init__(self, source: str):
         self.source = source
         self.stats = StreamStats()
+        self.stats.url = str(source)
         self._cap = cv2.VideoCapture(source)
         if not self._cap.isOpened():
             self._cap.release()
@@ -171,6 +177,11 @@ class MjpegHttpReader:
         self.resolver = resolver
         self.watchdog = watchdog
         self._last_check = 0.0
+        # Remembered between watchdog ticks; see check_source().
+        self._last_valid = True
+        # The address a frame was last actually decoded from, as opposed to the one we are
+        # asking for. The diagnostics need both.
+        self.last_frame_url = ""
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
         self.stats = StreamStats()
@@ -180,7 +191,12 @@ class MjpegHttpReader:
         self._width = 0
         self._height = 0
         self._lock = threading.Lock()
-        self._pending: Deque[np.ndarray] = deque()
+        # (epoch, frame). The epoch is the connection the frame came from: a frame decoded
+        # from the old socket can be in flight when the address changes, and appending it to
+        # the queue the new connection feeds would present the old picture as the new input.
+        self._pending: Deque[Tuple[int, np.ndarray]] = deque()
+        self._epoch = 0
+        self._frames_from_stale = 0
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._connect()                     # fail here, not in the background, if the URL is bad
@@ -209,6 +225,7 @@ class MjpegHttpReader:
         self.stats.connect_attempts += 1
         self.stats.connected = True
         self.stats.connected_since = time.time()
+        self.stats.url = self.url
 
     def _close(self, reason: str = "") -> None:
         if self._resp is not None:
@@ -285,9 +302,17 @@ class MjpegHttpReader:
         while not self._stop.is_set():
             if self._resp is None and not self._reconnect():
                 continue
+            with self._lock:
+                epoch = self._epoch
+                # Take a local reference under the lock. `force_reconnect()` can close the
+                # response from another thread; dereferencing `self._resp` afterwards crashed
+                # the pump with AttributeError: 'NoneType' has no attribute 'read'.
+                resp = self._resp
+            if resp is None:
+                continue
             try:
-                chunk = self._resp.read(READ_SIZE)
-            except (socket.timeout, urllib.error.URLError, OSError):
+                chunk = resp.read(READ_SIZE)
+            except (socket.timeout, urllib.error.URLError, OSError, ValueError):
                 chunk = b""
             if self._stop.is_set():
                 break
@@ -309,10 +334,15 @@ class MjpegHttpReader:
                 if frame is None:
                     continue
                 with self._lock:
+                    if epoch != self._epoch or not self._last_valid:
+                        self._frames_from_stale += 1
+                        continue
                     if len(self._pending) >= MAX_PENDING:
                         self._pending.popleft()
                         self.stats.skipped += 1
-                    self._pending.append(frame)
+                    self._pending.append((epoch, frame))
+                    self.last_frame_url = self.url
+                    self.stats.last_frame_url = self.url
 
     def _decode(self, jpeg: bytes) -> Optional[np.ndarray]:
         if len(jpeg) < 4 or jpeg[:2] != b"\xff\xd8":
@@ -338,17 +368,32 @@ class MjpegHttpReader:
         """
         if self._thread is None:                    # threaded=False: read inline, one chunk per call
             self._pump_once()
+        if self.resolver is not None and not self._last_valid:
+            # There is no trustworthy target. The old connection may still be delivering, and
+            # its frames must not reach the caller - that is what "not valid input" means for
+            # whoever consumes it, not just for the watchdog's return value.
+            self._drop_pending()
+            return None
         with self._lock:
-            frame = self._pending.popleft() if self._pending else None
-        return frame
+            while self._pending:
+                epoch, frame = self._pending.popleft()
+                if epoch == self._epoch:
+                    return frame
+                self._frames_from_stale += 1
+            return None
 
     def _pump_once(self) -> None:
         """One synchronous read, for threaded=False and for the tests."""
         if self._resp is None and not self._reconnect():
             return
+        with self._lock:
+            epoch = self._epoch
+            resp = self._resp
+        if resp is None:
+            return
         try:
-            chunk = self._resp.read(READ_SIZE)
-        except (socket.timeout, urllib.error.URLError, OSError):
+            chunk = resp.read(READ_SIZE)
+        except (socket.timeout, urllib.error.URLError, OSError, ValueError):
             chunk = b""
         if not chunk:
             self._reconnect()
@@ -377,30 +422,43 @@ class MjpegHttpReader:
         reader stayed on a board that was no longer the target.
 
         Returns True when the input is still valid.
+
+        The validity is *remembered*: between watchdog ticks this returns the last answer, not
+        `True`. Returning True while throttled would undo the previous "not valid" on the very
+        next iteration, so a caller sampling faster than the watchdog would see the input flip
+        back to valid spuriously - and the frames still arriving from the untrusted connection
+        would be accepted again.
         """
         if self.resolver is None:
             return True                                  # explicit input: nothing to check
         now = now if now is not None else time.time()
         if self._last_check and (now - self._last_check) < self.watchdog:
-            return True
+            return self._last_valid
         self._last_check = now
 
         try:
             candidate = self.resolver()
         except Exception as exc:                          # noqa: BLE001
             self.stats.last_switch_reason = f"resolver raised: {type(exc).__name__}: {exc}"
-            return True                                  # a broken resolver is not evidence
+            # A broken resolver is not evidence either way: keep the previous verdict.
+            return self._last_valid
         if not candidate:
             # Ambiguous, unknown or unbound: the old connection is not a valid input any more,
             # whatever it is still sending.
-            self.stats.last_switch_reason = "no usable address; the current input is not trusted"
+            self._set_valid(False, "no usable address; the current input is not trusted")
             self._drop_pending()
             return False
         if candidate == self.url:
+            self._set_valid(True, "")
             return True
-        self.stats.last_switch_reason = f"{self.url} -> {candidate}"
+        self._set_valid(True, f"{self.url} -> {candidate}")
         self.force_reconnect(candidate)
         return True
+
+    def _set_valid(self, valid: bool, reason: str) -> None:
+        self._last_valid = valid
+        if reason:
+            self.stats.last_switch_reason = reason
 
     def _drop_pending(self) -> None:
         """Throw away frames queued from the previous input.
@@ -412,12 +470,19 @@ class MjpegHttpReader:
         with self._lock:
             dropped = len(self._pending)
             self._pending.clear()
-        self.stats.frames_discarded_on_switch += dropped
+            self.stats.frames_discarded_on_switch += dropped
 
     def force_reconnect(self, url: str) -> None:
-        """Switch input now: replace the URL, drop buffered frames, close the socket."""
+        """Switch input now: replace the URL, drop buffered frames, close the socket.
+
+        The epoch is bumped under the same lock that guards the queue, so a frame decoded from
+        the old connection either lands before the bump (and is then discarded by read()) or
+        after it (and is refused at enqueue). Either way it never reaches the caller.
+        """
         with self._lock:
             self.url = url
+            self.stats.url = url
+            self._epoch += 1
         self._drop_pending()
         self._close(f"switching to {url}")
         self.stats.source_switches += 1
