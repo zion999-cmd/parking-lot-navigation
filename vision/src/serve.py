@@ -912,8 +912,12 @@ class OverviewSources:
                 self._board_base()
                 if self.poller is not None and self.judge is not None:
                     now = time.time()
-                    self._states = self.judge.update(self.poller.snapshot(now), now,
-                                                     signature=self._signature())
+                    # One signature for both: the snapshot is taken *of* the target the judge
+                    # is asked to judge. Two separate reads could disagree, and the window would
+                    # then open with the previous generation's samples.
+                    signature = self._signature()
+                    self._states = self.judge.update(
+                        self.poller.snapshot(now, signature=signature), now, signature=signature)
             except Exception:                          # noqa: BLE001
                 pass
             self._stop.wait(period)

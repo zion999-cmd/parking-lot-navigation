@@ -406,7 +406,7 @@ def test_S12_an_explicit_source_is_not_replaced_by_discovery(registry_path):
         stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
                                         timeout=1.0, reconnect_delay=0.05, resolver=None)
         try:
-            assert stream._resolve_new_url() is None
+            assert stream._next_url() == ("keep", "")
             assert calls["n"] == 0, "discovery must not be consulted at all in this mode"
         finally:
             stream.close()
@@ -421,7 +421,7 @@ def test_S12_auto_mode_does_replace_the_address():
                                         timeout=1.0, reconnect_delay=0.05,
                                         resolver=lambda: "http://10.0.0.77/stream")
         try:
-            assert stream._resolve_new_url() == "http://10.0.0.77/stream"
+            assert stream._next_url() == ("switch", "http://10.0.0.77/stream")
         finally:
             stream.close()
     finally:
@@ -833,6 +833,11 @@ def sandbox(tmp_path, monkeypatch):
     original_writer = device_registry.Writer.__init__
     monkeypatch.setattr(device_registry.Writer, "__init__",
                         lambda self, path=None: original_writer(self, devices))
+    # The identity memory is per process, like the installation it describes. A test that reuses a
+    # device id in a new sandbox is a different fictional installation, not the same one.
+    device_registry.forget_all_conflicts()
+    for host in ("10.0.0.5", "10.0.0.9", "10.0.0.77", "10.0.0.99", "192.168.3.118"):
+        device_registry.forget_probe(host)
     return {"devices": devices, "target": target, "hint": hint, "root": root}
 
 
@@ -1820,30 +1825,97 @@ def test_a_verified_but_unbound_device_does_not_feed_the_business_pipeline(sandb
 
 
 def test_a_bound_device_in_date_is_still_refused_when_its_address_was_taken(sandbox):
-    """The reverse case the review asked for: record still fresh, but the IP is somebody else's."""
+    """The record is fresh and stays fresh; the *address* is what changed hands.
+
+    The earlier version of this test advanced the clock past STALE_AFTER_S, so the resolver took
+    the stale branch and the case it claimed to cover - "in date, but the IP is somebody else's" -
+    was never reached. Here A is verified (one second ago) and stays verified: the only thing that
+    can catch this is asking who answers at the address we are about to use.
+    """
     now = time.time()
     see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
     bind(sandbox, "esp32-aaaa1111")
 
-    # A's record is *in date* - verified a second ago - but the address now answers as B.
-    probe_answers = {"10.0.0.5": {"ok": True, "device_id": "esp32-bbbb2222",
-                                  "firmware": "0.3.3", "reason": ""}}
-    original = device_registry.probe_identity
-    device_registry.probe_identity = lambda host, timeout=2.0: probe_answers.get(
-        host, {"ok": False, "device_id": "", "firmware": "", "reason": "no answer"})
-    device_registry.forget_probe("10.0.0.5")
+    # A's record is in date - verified a second ago - but the address now answers as B.
+    probes = []
 
-    # Make A look stale so the resolver probes the address (that is the branch that catches it).
-    resolver_ = resolver(sandbox["devices"], now + device_registry.STALE_AFTER_S + 2)
+    def probe(host, timeout=2.0):
+        probes.append(host)
+        return {"ok": True, "device_id": "esp32-bbbb2222", "firmware": "0.3.3", "reason": ""}
+
+    original = device_registry.probe_identity
+    device_registry.probe_identity = probe
+    device_registry.forget_probe("10.0.0.5")
     try:
-        result = resolver_.resolve(now + device_registry.STALE_AFTER_S + 2)
-        assert result.state == device_registry.STATE_UNKNOWN, result
-        assert result.host == ""
+        # No clock advance: this is the verified branch, taken at the record's own time.
+        registry_now = device_registry.Registry(sandbox["devices"], now=now + 1.0)
+        assert registry_now.state_of(registry_now.devices()["esp32-aaaa1111"], now + 1.0) \
+            == device_registry.STATE_VERIFIED, "A must stay verified: no clock advance, no stale branch"
+        result = resolver(sandbox["devices"], now + 1.0).resolve(now + 1.0)
+        assert result.source == "address-taken", result
+        assert result.host == "", f"{result.host} is somebody else's address now"
         assert not result.allows_business_data
+        assert not result.allows_probe, "nothing may be fetched from an address we cannot vouch for"
         assert "esp32-bbbb2222" in result.reason
+        # The record itself is untouched: the resolver does not write what discovery owns.
+        device = device_registry.Registry(sandbox["devices"]).devices()["esp32-aaaa1111"]
+        assert device["host"] == "10.0.0.5"
     finally:
         device_registry.probe_identity = original
         device_registry.forget_probe("10.0.0.5")
+
+    assert probes, "the address was never checked, so the conflict could not have been seen"
+
+
+def test_the_identity_check_is_budgeted_and_the_revocation_outlives_a_failed_probe(sandbox):
+    """One probe per address per window, and a later timeout does not put the address back."""
+    now = time.time()
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+
+    calls = {"n": 0, "mode": "other"}
+
+    def probe(host, timeout=2.0):
+        calls["n"] += 1
+        if calls["mode"] == "other":
+            return {"ok": True, "device_id": "esp32-bbbb2222", "firmware": "0.3.3", "reason": ""}
+        if calls["mode"] == "same":
+            return {"ok": True, "device_id": "esp32-aaaa1111", "firmware": "0.3.3", "reason": ""}
+        return {"ok": False, "device_id": "", "firmware": "", "reason": "timed out"}
+
+    original = device_registry.probe_identity
+    device_registry.probe_identity = probe
+    device_registry.forget_probe("10.0.0.5")
+    try:
+        first = resolver(sandbox["devices"], now).resolve(now)
+        assert first.host == "" and "esp32-bbbb2222" in first.reason
+        assert calls["n"] == 1
+
+        # Ten resolves inside the budget: no further requests.
+        for step in range(10):
+            later = resolver(sandbox["devices"], now + step * 0.1).resolve(now + step * 0.1)
+            assert later.host == "", "an address already known to answer as B was admitted"
+        assert calls["n"] == 1, f"the probe ran {calls['n']} times inside the budget"
+
+        # The probe now fails (the board is busy). A failure is not evidence of a conflict *or* of
+        # a resolution: the address stays revoked, because the conflict was actually observed.
+        calls["mode"] = "fail"
+        expired = now + device_registry.PROBE_BUDGET_S + 1
+        after = resolver(sandbox["devices"], expired).resolve(expired)
+        assert calls["n"] == 2, "the budget expired without asking again"
+        assert after.host == "", "a failed probe reinstated an address that answered as somebody else"
+        assert "esp32-bbbb2222" in after.reason
+
+        # And the bound device answering there again is what clears it.
+        calls["mode"] = "same"
+        device_registry.forget_probe("10.0.0.5")
+        back = resolver(sandbox["devices"], now + 120).resolve(now + 120)
+        assert back.host == "10.0.0.5", "the recovered address was not admitted again"
+        assert device_registry.address_conflict("esp32-aaaa1111", "10.0.0.5") is None
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.5")
+        device_registry.forget_all_conflicts()
 
 
 def test_the_board_poller_will_not_adopt_a_document_without_the_expected_identity():
@@ -2409,3 +2481,119 @@ def test_an_explicit_source_does_not_go_through_admission_at_all():
             stream.close()
     finally:
         server.close()
+
+
+def test_the_reconnect_path_does_not_reconnect_an_address_it_may_not_use():
+    """`None` meant both "unchanged" and "nothing usable", so the reader kept retrying the old URL.
+
+    The old connection is still delivering, and the target is untrusted: reconnecting it means
+    accepting frames and discarding every one of them, which looks like a working stream.
+    """
+    server = CountingStream()
+    state = {"url": f"http://127.0.0.1:{server.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.02,
+                                        resolver=lambda: state["url"], watchdog=0.0)
+        try:
+            assert stream._next_url() == ("keep", "")
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+
+            state["url"] = ""                      # the target is gone
+            assert stream._next_url() == ("none", "")
+            attempts_before = stream.stats.connect_attempts
+            frames_before = stream.stats.frames        # the reader's count, not the server's
+            for _ in range(20):
+                assert stream._reconnect() is False
+                time.sleep(0.02)
+            assert stream.stats.connect_attempts == attempts_before, \
+                "the reader re-opened the address it had just refused"
+            assert stream.stats.connected is False
+            assert stream._last_valid is False
+            assert stream._admitted is False
+            assert stream.read() is None, "frames from a refused target reached the caller"
+            assert stream.stats.last_switch_reason, "the refusal is not explained anywhere"
+
+            # Recovery is the same rule as before: a valid target, then a real frame from it.
+            state["url"] = f"http://127.0.0.1:{server.port}/stream"
+            deadline = time.time() + 15
+            while time.time() < deadline and stream.stats.frames == frames_before:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > frames_before, "the reader did not recover"
+            assert stream.check_source() is True
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_the_judgement_window_does_not_open_with_the_previous_generation():
+    """The window, the held verdicts and the samples all belong to one target.
+
+    The poller and the judging run on different beats, so after a generation change the cached
+    readings describe the board that was there before. Feeding them to the new generation means the
+    new board's first verdict is decided by the old board's field history - and a held verdict says
+    "no new sample, this is still the old judgement", which is exactly what it must not say.
+    """
+    baseline = mag_baseline.MagBaseline(bays={
+        "B1": {"channel": 0, "valid": True, "mean_xyz_ut": {"x": 0.0, "y": 0.0, "z": 0.0},
+               "ut_per_lsb": 0.1},
+    })
+    judge = mag_baseline.MagJudge(baseline)
+    first = ("esp32-aaa", "10.0.0.5", 1, "verified", "esp32-aaa", True)
+
+    # Two samples one second apart under the first generation: a real verdict.
+    for step in range(3):
+        frame = {0: {"reads": step + 1, "t": 1000.0 + step * 0.2, "ok": True,
+                     "x": 900.0, "y": 0.0, "z": 0.0, "age": 0.0}}
+        judge.update(frame, now=1000.0 + step * 0.2, signature=first)
+    assert judge._history, "no window was collected"
+    assert any(entry for entry in judge._last_result.values()), "no verdict was reached"
+    assert judge._last_result, "the held verdicts are the thing that must not cross generations"
+
+    second = ("esp32-aaa", "10.0.0.5", 2, "verified", "esp32-aaa", True)
+    states = judge.update({}, now=1000.5, signature=second)
+    assert judge._history == {}, "the window survived the generation change"
+    assert judge._last_result == {}, "a held verdict survived into the new generation"
+    assert states["B1"]["state"] == "UNKNOWN", states["B1"]
+    assert "holding" not in states["B1"]["reason"], states["B1"]
+
+    # And a sample that really is from the new target opens a new window (this is the point of
+    # clearing rather than locking: the new generation judges its own samples).
+    judge.update({0: {"reads": 1, "t": 1000.6, "ok": True, "x": 900.0, "y": 0.0, "z": 0.0,
+                      "age": 0.0}}, now=1000.6, signature=second)
+    fresh = judge.update({0: {"reads": 2, "t": 1000.8, "ok": True, "x": 900.0, "y": 0.0,
+                              "z": 0.0, "age": 0.0}}, now=1000.8, signature=second)
+    assert list(judge._history) == ["B1"], judge._history
+    assert fresh["B1"]["state"] in ("NORMAL", "CHANGED"), fresh["B1"]
+
+
+def test_a_snapshot_of_the_old_generation_is_not_offered_to_the_new_one():
+    """The reader side runs on its own beat; the cache is not allowed to speak for a new target."""
+    poller = mag_baseline.MagPoller("/api/mag", rate_hz=1.0)
+    signature = ("esp32-aaa", "10.0.0.5", 1, "verified", "esp32-aaa", True)
+    try:
+        # Pretend a sample was collected under generation 1.
+        with poller._lock:
+            poller._source_signature = signature
+            poller._readings = {0: {"reads": 5, "t": time.time(), "ok": True,
+                                    "x": 1.0, "y": 2.0, "z": 3.0}}
+        current = poller.snapshot(signature=signature)
+        assert 0 in current and current["_meta"]["same_target"] is True
+
+        later = ("esp32-aaa", "10.0.0.5", 2, "verified", "esp32-aaa", True)
+        new = poller.snapshot(signature=later)
+        assert 0 not in new, "the previous generation's sample was offered as the new one's"
+        assert new["_meta"]["same_target"] is False
+        judge = mag_baseline.MagJudge(mag_baseline.MagBaseline(bays={
+            "B1": {"channel": 0, "valid": True, "mean_xyz_ut": {"x": 0.0, "y": 0.0, "z": 0.0},
+                   "ut_per_lsb": 0.1}}))
+        states = judge.update(new, now=time.time(), signature=later)
+        assert states["B1"]["state"] == "UNKNOWN"
+        assert "not reported" in states["B1"]["reason"], states["B1"]
+    finally:
+        poller.stop()

@@ -194,17 +194,29 @@ class MagPoller(threading.Thread):
         self._stop.set()
 
     # -- reader side --------------------------------------------------------------------
-    def snapshot(self, now=None):
-        """{(channel): reading} with an 'age' in seconds added, evaluated at `now`."""
+    def snapshot(self, now=None, signature=None):
+        """{(channel): reading} with an 'age' in seconds added, evaluated at `now`.
+
+        `signature` asks for the snapshot *of that target*. Readings collected from a different
+        one are not offered at all: the reader side runs on its own beat, so between a generation
+        change and the poller's next sweep the cached readings still describe the previous board,
+        and handing them to the new target's judgement window is how one board's field history
+        decides another's verdict.
+        """
         now = time.time() if now is None else now
         with self._lock:
-            copy = {channel: dict(value) for channel, value in self._readings.items()}
+            collected_under = self._source_signature
+            same_target = (signature is None or collected_under is None
+                           or signature == collected_under)
+            copy = {channel: dict(value) for channel, value in self._readings.items()} \
+                if same_target else {}
             error = self._last_error
             polls, duplicates = self._polls, self._duplicates
             scales = dict(self._scales)
         for value in copy.values():
             value["age"] = now - value["t"]
-        copy["_meta"] = {"error": error, "polls": polls, "duplicates": duplicates, "scales": scales}
+        copy["_meta"] = {"error": error, "polls": polls, "duplicates": duplicates, "scales": scales,
+                         "same_target": same_target}
         return copy
 
 
@@ -360,6 +372,10 @@ class MagJudge:
                 self._history = {}
                 self._last_reads = {}
                 self._state = {}
+                # Also the held verdicts: "no new sample; holding the last judgement" is a promise
+                # that the *same* device is still in the same field. Across a generation it would
+                # carry the previous board's judgement into this one's window.
+                self._last_result = {}
                 self.generation_resets += 1
         if self.baseline is None:
             return {bay: {"state": "UNKNOWN", "delta_ut": None, "delta_counts": None, "channel": None,

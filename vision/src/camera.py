@@ -310,8 +310,13 @@ class MjpegHttpReader:
                 # Stop reading the old connection entirely: it is producing input nobody may use,
                 # and keeping the socket busy costs the board its single frame slot.
                 self._close("no usable target")
-                self._stop.wait(0.05)
-                continue
+                # Recovery must not depend on a caller that happens to be running: ask the same
+                # watchdog the loop asks (its own throttle applies), and resume only if the target
+                # is admitted again. The frame that follows is what confirms the recovery.
+                self.check_source()
+                if not self._admitted:
+                    self._stop.wait(0.05)
+                    continue
             if self._resp is None and not self._reconnect():
                 continue
             with self._lock:
@@ -387,7 +392,9 @@ class MjpegHttpReader:
         """One synchronous read, for threaded=False and for the tests."""
         if self.resolver is not None and not self._admitted:
             self._close("no usable target")
-            return
+            self.check_source()                 # throttled; may admit the target again
+            if not self._admitted:
+                return
         if self._resp is None and not self._reconnect():
             return
         with self._lock:
@@ -539,22 +546,28 @@ class MjpegHttpReader:
         self.stats.source_switches += 1
         self.stats.last_disconnect_reason = f"switched to {url}"
 
-    def _resolve_new_url(self) -> Optional[str]:
-        """Ask the resolver for the current URL. None means "keep the one we have"."""
+    def _next_url(self) -> Tuple[str, str]:
+        """What to do about the address: ("keep", "") | ("switch", url) | ("none", "").
+
+        Three outcomes, because two of them used to share `None`. "The address has not changed" and
+        "there is no address I may use" are opposite instructions, and the reconnect path read both
+        as the first one - so a reader whose target had become untrusted went on reconnecting to the
+        very address it had just been told not to use.
+        """
         if self.resolver is None:
-            return None
+            return ("keep", "")                              # explicit input: never re-resolved
         try:
             candidate = self.resolver()
-        except Exception as exc:                          # noqa: BLE001 - never kill the pump
+        except Exception as exc:                             # noqa: BLE001 - never kill the pump
             self.stats.last_switch_reason = f"resolver raised: {type(exc).__name__}: {exc}"
-            return None
+            return ("keep", "")        # a broken resolver is not evidence that the address is bad
         if not candidate:
             self.stats.last_switch_reason = "the resolver has no usable address"
-            return None
+            return ("none", "")
         if candidate == self.url:
-            return None
+            return ("keep", "")
         self.stats.last_switch_reason = f"{self.url} -> {candidate}"
-        return candidate
+        return ("switch", candidate)
 
     def _reconnect(self) -> bool:
         """Try to get the stream back. False means not now (so the pump can stop promptly).
@@ -573,8 +586,20 @@ class MjpegHttpReader:
         # Ask where the camera is *now* before trying again. A board that took a new DHCP
         # lease will never answer at the old address, so retrying it forever - which is what
         # this used to do - is indistinguishable from a dead board.
-        candidate = self._resolve_new_url()
-        if candidate is not None:
+        action, candidate = self._next_url()
+        if action == "none":
+            # There is no address we may use. Reconnecting the old one would mean asking a target
+            # that was just declared untrustworthy for frames, and then having to throw every one
+            # of them away: the connection would look alive while the input stayed invalid.
+            self._admit(False, self.stats.last_switch_reason or "no usable address")
+            self._last_valid = False
+            self._drop_pending()
+            self._close("no usable target")
+            self.stats.last_reconnect_ok = False
+            # Keep the retry cadence: the reason may go away (a beacon reply, a new binding).
+            self._stop.wait(self.reconnect_delay)
+            return False
+        if action == "switch":
             # A different board at the same epoch would let its predecessor's in-flight
             # frames through.
             with self._lock:
@@ -585,6 +610,7 @@ class MjpegHttpReader:
             self._last_valid = False
             self._drop_pending()
             self.stats.source_switches += 1
+        self._admit(True)
 
         time.sleep(self.reconnect_delay)
         if self._stop.is_set():

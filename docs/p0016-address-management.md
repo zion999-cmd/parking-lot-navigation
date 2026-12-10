@@ -461,6 +461,10 @@ LED 链 B（板子取不到文档） | ✅ `mode=dark-stale`、`status=stale`、
 - **记录有效但地址已被别人占用**：A 的记录还在有效期内（1 秒前 verified），地址上答话的是 B
   → 解析返回 `address-taken` 且**不给地址**，业务准入为假。
 
+  ⚠️ **撤回上一轮的说法**：这条用例当时并没有覆盖它声称的场景 —— 它把时钟推到
+  `STALE_AFTER_S + 2`，解析走的是**本来就带探测**的 stale 分支，"记录仍在有效期内"恰恰没被测到，
+  verified 分支里**根本没人问地址上是谁**。测了别的东西的用例比没有用例更糟：它让缺口看起来已被覆盖。
+
 旧固件（无 `identity` 端点，永远无法 `verified`）的独立路径是**显式地址**：`--source` 时不接
 `resolver`，既不探测也不拒绝（`./start.sh --source http://<board>/stream`）。拒绝信息里会直接给出
 这一行，而不是只说"not admitted"。
@@ -495,6 +499,65 @@ LED 链 B（板子取不到文档） | ✅ `mode=dark-stale`、`status=stale`、
 返回 `False`（原因 `waiting for a frame from <url>`），`_accept()` 接受第一帧时才把状态翻成有效。
 顺手补掉一个只有真实线程才会暴露的窗口：`force_reconnect()` 现在**先关连接、再换代次**，
 否则 pump 可能在新代次下读到旧 socket 的帧，把它当成新目标的第一帧、确认一次并未发生的恢复。
+
+---
+
+## 10e. 补漏（有效期内也要确认身份；地址三态；代次不串场）
+
+上一轮的三件事没有做实，这一轮补上。三处都是"判断写好了但没接到会出问题的地方"。
+
+### ① 新业务连接确认目标身份，冲突立即撤销
+
+`_resolve_bound()` 只在 **stale** 分支里问"这个地址上是谁"。verified / discovered 分支直接放行 ——
+所以"记录还在有效期内、但地址已经换人"这件事，生产代码里从来没有检查过。
+
+现在两个分支走同一个判定 `_identity_conflict(bound_id, host, device, now)`：
+
+| 探测回答 | 结果 |
+|---|---|
+| 别的 `device_id` | `address-taken`：不给地址，`allows_probe` 与 `allows_business_data` 全为假 |
+| 就是绑定设备 | 正常放行 |
+| 没答话 / 超时 / 无 identity | **不算冲突证据**（单槽板子忙不等于换了板子），按记录放行 |
+
+**有界**：`probe_identity_cached` 每地址每 `PROBE_BUDGET_S`（30 s）一次。实测 101 次 `resolve()` 只发
+**1 次** HTTP：首次 0.162 s（就是一次真探测），其后每次 0.28 ms。相对 `BoardPoller` 已有的 1 次/秒是
+3% 的增量。
+
+**撤销要留得住**：`_address_conflicts[(device_id, host)]` 记住"谁占了那个地址"，于是"下一次探测
+超时"不会把刚撤销的地址放回来（fail closed）；反过来，只有**绑定设备自己又在这个地址上答话**才清掉
+它 —— 撤销是硬的，但不是永久的，不需要重启。记忆是每进程的（一个安装一块板子），测试里每个 sandbox
+会清空。
+
+### ② `_reconnect()` 不再把"无可用目标"当成"地址没变"
+
+`_resolve_new_url()` 用 `None` 同时表示"地址没变"和"没有可用地址"，于是 pump 在目标被判不可信之后
+继续重连那个地址：连接看起来活着，帧一张都进不来（每一张都被准入拒掉）。
+
+现在是三态 `_next_url() -> ("keep" | "switch" | "none", url)`：
+
+- `keep` —— 地址没变（或显式输入，从不重解析）；
+- `switch` —— 换地址，换代次、丢队列、撤销"已确认"；
+- `none` —— **不建连**：撤销准入、丢弃队列、关闭连接、按原节拍重试并说明原因。
+
+恢复仍是"已接纳 + 真帧"，并且 pump 自己在未接纳时会调一次 `check_source()`（带节流），
+所以恢复不依赖"恰好有调用方在跑"。
+
+### ③ 地磁判定不串代次
+
+`MagJudge` 换代次时现在连 `_last_result` 一起清：那句
+`no new sample; holding the last judgement` 的前提是**同一台设备仍在同一片磁场里**，跨代次保留就等于
+用上一块板子的判断替这一块作答。
+
+`MagPoller.snapshot(now, signature=...)` 只交出**该代次**的读数（`_meta.same_target`）：polling 与
+判定跑在不同节拍上，换代次到下一次采样之间缓存里还是上一块板子的样本。serve 用**同一个** signature
+取快照、喂判定 —— 两次独立解析可能不一致，而窗口一旦拿着旧样本打开，第一句判断就已经错了。
+
+### 真机对照（板子在线，`esp32-14c19f28a1c8 @ 192.168.3.118`）
+
+重启后 25 s：`address.current` = `state=verified / business=true`；视觉 964 帧、
+`last_frame_age 0.01 s`；诊断 `board observed (1.1 s)`；地磁四车位 `CHANGED` 且带 delta；
+`publish.write_ok=true`、0 次失败。启动最初一两秒地磁显示 `channel N not reported` 是**新代次还没
+采到样本**，比之前"拿上一块板子的判断回答"要好。
 
 ---
 
@@ -552,6 +615,21 @@ python tools/bind.py --unbind
 #          out/parking_state.json 48 车位全 UNKNOWN 且仍在刷新
 python tools/bind.py --auto
 #    期待: 12 秒内 business == True、frames 恢复、publish.write_ok == True
+
+# 8) 地址身份冲突（台面上只有一块板子，所以用伪造的探测回答复现）
+python3 - <<'PY'
+import sys, time; sys.path.insert(0, "vision/src")
+import device_registry as d
+r = d.Resolver().resolve()                       # verified, business=True
+d.probe_identity = lambda host, timeout=2.0: {"ok": True, "device_id": "esp32-ffffffffffff",
+                                             "firmware": "0.3.3", "reason": ""}
+d.forget_probe(r.host)
+bad = d.Resolver().resolve()                     # 期待: address-taken, host=""
+print(bad.state, repr(bad.host), bad.allows_business_data, bad.allows_probe)
+PY
+#    期待: address-taken, '', False, False —— 记录仍 verified（不改时钟、不改记录）
+#    注意: 记忆只在"探测没答话"时兜底；板子自己在该地址重新答话就会清掉它
+#    真实换板子：把另一块板子插到这个 IP 上，30 秒内同一条结论自然出现
 ```
 
 ---

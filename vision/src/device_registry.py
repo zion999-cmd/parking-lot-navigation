@@ -418,6 +418,44 @@ class Resolver:
                           {"host": DEFAULT_HOST, "source": "default"},
                           "the compiled-in candidate address, never verified")
 
+    def _identity_conflict(self, bound_id: str, host: str, device: dict, now: float) -> str:
+        """Return the identity occupying `bound_id`'s address, or "" when there is none.
+
+        Two sources of evidence, and the newer one wins:
+
+        * a conflict already observed (remembered, so that a later failed probe cannot quietly
+          re-admit an address we know answers as somebody else);
+        * a probe right now, budgeted per address by `probe_identity_cached`.
+
+        A probe that does not answer is *not* evidence of a conflict - a board busy with its single
+        camera slot is not a different board - so only an answer naming another device revokes. The
+        remembered conflict is kept until the bound device itself answers at that address.
+        """
+        if not host:
+            return ""
+        known = address_conflict(bound_id, host)
+        # Always ask (budgeted). Returning the remembered conflict without asking would make the
+        # revocation permanent: the only thing that can clear it is the bound device answering here.
+        probe = probe_identity_cached(host, now=now)
+        answered = probe.get("ok") and probe.get("device_id")
+        if answered and probe["device_id"] != bound_id:
+            note_address_conflict(bound_id, host, probe["device_id"], now)
+            return probe["device_id"]
+        if answered:
+            # The bound device itself answered here: the earlier conflict, if any, is history.
+            forget_address_conflict(bound_id, host)
+            return ""
+        # No answer: not evidence either way, so fall back to what we saw before - unless the
+        # record has been verified again since, which is newer evidence than the conflict.
+        verified_at = device.get("verified_at")
+        newer_record = (isinstance(verified_at, (int, float))
+                        and not isinstance(verified_at, bool)
+                        and known is not None
+                        and verified_at > known[1])
+        if known is not None and not newer_record:
+            return known[0]
+        return ""
+
     def _probe_candidate(self, host: str, source: str, now: float) -> Resolution:
         """Decide what a candidate address may be used for, by asking who answers there.
 
@@ -460,18 +498,29 @@ class Resolver:
                               f"the bound device {bound_id} has never been seen", bound_id=bound_id)
         state = self.registry.state_of(device, now)
         if state in (STATE_VERIFIED, STATE_DISCOVERED):
-            return Resolution(device.get("host", ""), device.get("source", "registry"), state,
+            host = device.get("host", "")
+            # A record being in date says the record is recent; it does not say the address still
+            # belongs to this device. For an address about to be handed to a *business* consumer,
+            # ask who is there. The probe is budgeted per address (PROBE_BUDGET_S), so this is one
+            # request per window, never one per frame.
+            other = self._identity_conflict(bound_id, host, device, now)
+            if other:
+                return Resolution("", "address-taken", STATE_UNKNOWN, device,
+                                  f"{host} now answers as {other}, not the bound {bound_id}",
+                                  bound_id=bound_id,
+                                  generation=int(device.get("generation") or 0))
+            return Resolution(host, device.get("source", "registry"), state,
                               device, "", bound_id=bound_id,
                               generation=int(device.get("generation") or 0))
         if state == STATE_STALE:
             host = device.get("host", "")
-            probe = probe_identity_cached(host, now=now) if host else {"ok": False}
-            if probe.get("ok") and probe.get("device_id") and probe["device_id"] != bound_id:
-                # Somebody else has taken the bound device's old address. Their data is not
-                # this installation's data, and their identity is not the one we follow.
+            # Same question as the verified branch, and the same memory of the answer: a stale record
+            # whose address now answers as another device is not this installation's board.
+            other = self._identity_conflict(bound_id, host, device, now)
+            if other:
                 return Resolution("", "address-taken", STATE_UNKNOWN, device,
-                                  f"{host} now answers as {probe['device_id']}, not the bound "
-                                  f"{bound_id}", bound_id=bound_id,
+                                  f"{host} now answers as {other}, not the bound {bound_id}",
+                                  bound_id=bound_id,
                                   generation=int(device.get("generation") or 0))
             return Resolution(host, "registry-stale", STATE_STALE, device,
                               f"the bound device {bound_id} has not answered for a while",
@@ -609,6 +658,12 @@ class Writer:
 #: window, shared, is enough - the answer changes when the address changes, not faster.
 PROBE_BUDGET_S = 30.0
 _probe_cache: Dict[str, tuple] = {}
+#: (bound_id, host) -> (other_device_id, observed_at). A conflict we have actually seen. It is
+#: remembered rather than re-derived because the next probe may fail (a board busy streaming times
+#: out), and "the probe failed" must not quietly re-admit an address we know answers as somebody
+#: else. Bounded like the probe cache, and cleared by evidence in the other direction: the bound
+#: device answering at that address.
+_address_conflicts: Dict[tuple, tuple] = {}
 _probe_lock = None
 
 
@@ -651,6 +706,46 @@ def probe_identity_cached(host: str, timeout: float = 2.0,
 def forget_probe(host: str) -> None:
     with _lock():
         _probe_cache.pop(host, None)
+
+
+def note_address_conflict(device_id: str, host: str, other_id: str,
+                          now: Optional[float] = None) -> None:
+    """Remember that `host` answers as `other_id`, not as `device_id`.
+
+    Called by the resolver when a probe says so. Remembering it is the point: the admission
+    decision is taken on every resolve, and the evidence that revoked it must not evaporate with
+    the probe cache.
+    """
+    if not device_id or not host or not other_id:
+        return
+    now = now if now is not None else time.time()
+    with _lock():
+        if len(_address_conflicts) > 64:
+            for key in sorted(_address_conflicts, key=lambda k: _address_conflicts[k][1])[:32]:
+                del _address_conflicts[key]
+        _address_conflicts[(device_id, host)] = (other_id, now)
+
+
+def forget_address_conflict(device_id: str, host: str) -> None:
+    with _lock():
+        _address_conflicts.pop((device_id, host), None)
+
+
+def forget_all_conflicts() -> None:
+    """Forget every remembered conflict.
+
+    The memory is per process, which matches the installation: one vision stack, one board it is
+    about. Tests stand up several fictional installations in one process, so they reset it - and so
+    does anything that decides the situation has changed underneath it.
+    """
+    with _lock():
+        _address_conflicts.clear()
+
+
+def address_conflict(device_id: str, host: str) -> Optional[tuple]:
+    """(other_device_id, observed_at) if this address is known to answer as somebody else."""
+    with _lock():
+        return _address_conflicts.get((device_id, host))
 
 
 def probe_identity(host: str, timeout: float = 2.0) -> dict:
