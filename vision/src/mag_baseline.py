@@ -55,7 +55,8 @@ class MagPoller(threading.Thread):
     detector already has a frame budget.
     """
 
-    def __init__(self, url, rate_hz=4.0, timeout=1.5, resolver=None, signature=None):
+    def __init__(self, url, rate_hz=4.0, timeout=1.5, resolver=None, signature=None,
+                 admission=None):
         """`url` is either a full URL or a path like "/api/mag".
 
         With a `resolver` (a callable returning the current base URL, or "" when there is
@@ -67,6 +68,10 @@ class MagPoller(threading.Thread):
         self.url = url
         self.resolver = resolver
         self.signature = signature
+        # Returns the *current* Resolution (or None). Called again after the response arrives:
+        # comparing against a snapshot taken before the request cannot see a change that
+        # happened while it was in flight - and that is the only case that matters here.
+        self.admission = admission
         self.period = 1.0 / max(rate_hz, 0.5)
         self.timeout = timeout
         self._stop = threading.Event()
@@ -140,10 +145,23 @@ class MagPoller(threading.Thread):
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 self._stop.wait(self.period)
                 continue
-            # The response belongs to the generation the request was made in. If the target
-            # changed while the request was in flight, the answer describes the previous
-            # device and must not enter the new cache.
-            if self.signature is not None and started_signature != self._source_signature:
+            # Re-read the target *now*. The signature captured before the request is not
+            # evidence about what happened while it was in flight.
+            if self.admission is not None:
+                current = None
+                try:
+                    current = self.admission()
+                except Exception:                     # noqa: BLE001 - admission must not kill the poller
+                    current = None
+                if current is None or not getattr(current, "allows_business_data", False):
+                    self.stale_responses += 1
+                    self._stop.wait(self.period)
+                    continue
+                if started_signature is not None and current.signature() != started_signature:
+                    self.stale_responses += 1
+                    self._stop.wait(self.period)
+                    continue
+            elif self.signature is not None and started_signature != self._source_signature:
                 self.stale_responses += 1
                 self._stop.wait(self.period)
                 continue
@@ -323,10 +341,26 @@ class MagJudge:
         self._state = {}
         self._last_reads = {}
         self._last_result = {}
+        self._signature = None
+        self.generation_resets = 0
 
-    def update(self, frame, now=None):
-        """frame is MagPoller.snapshot(). Returns {bay: {state, delta_ut, channel, reason}}."""
+    def update(self, frame, now=None, signature=None):
+        """frame is MagPoller.snapshot(). Returns {bay: {state, delta_ut, channel, reason}}.
+
+        `signature` is the target identity+generation. When it changes, the rolling window is
+        discarded: it is a window over *that* device's samples, and keeping it would let the
+        previous board's field history decide the new one's judgement for a full window.
+        """
         now = time.time() if now is None else now
+        if signature is not None:
+            if self._signature is None:
+                self._signature = signature
+            elif signature != self._signature:
+                self._signature = signature
+                self._history = {}
+                self._last_reads = {}
+                self._state = {}
+                self.generation_resets += 1
         if self.baseline is None:
             return {bay: {"state": "UNKNOWN", "delta_ut": None, "delta_counts": None, "channel": None,
                           "reason": "no baseline (press r with the bays empty)"}

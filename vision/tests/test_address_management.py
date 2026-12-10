@@ -758,9 +758,12 @@ def test_the_overview_sources_re_resolve_between_ticks():
 
     class FakeResolver:
         def resolve(self, now=None):
+            # A verified reading of the *bound* device: that is what the overview page is allowed
+            # to present. A candidate or an unbound device may be probed but not shown.
             return device_registry.Resolution(current["url"].split("//")[1], "beacon-reply",
                                               device_registry.STATE_VERIFIED,
-                                              {"device_id": "esp32-aaa"})
+                                              {"device_id": "esp32-aaa"},
+                                              bound_id="esp32-aaa")
 
     sources = serve.OverviewSources(resolver=FakeResolver())
     try:
@@ -793,6 +796,8 @@ def test_main_resolves_a_stream_url_from_the_registry(registry_path, monkeypatch
 
     writer(registry_path).note_device("esp32-aaa", "127.0.0.1", "beacon-reply",
                                       now=time.time())
+    # Discovery feeds the business pipeline, so the device has to be the bound one.
+    bind({"target": os.path.join(os.path.dirname(registry_path), "target.json")}, "esp32-aaa")
     monkeypatch.setattr(device_registry, "state_path", lambda: registry_path)
     monkeypatch.setattr(device_registry.Resolver, "__init__",
                         lambda self, registry=None, now=None: (
@@ -1226,19 +1231,24 @@ def test_the_reader_switches_even_while_the_old_stream_still_delivers():
             target["url"] = f"http://127.0.0.1:{new.port}/stream"
             new_before = new.frames
             switched = False
+            recovered = False
             deadline = time.time() + 15
             while time.time() < deadline:
-                if not stream.check_source():
-                    break
+                valid = stream.check_source()
                 if stream.url == target["url"] and new.frames > new_before:
                     switched = True
-                    break
+                    if valid:
+                        # Recovery means the new address is admitted *and* it has actually
+                        # delivered a frame - not merely "the URL changed".
+                        recovered = True
+                        break
                 stream.read()
                 time.sleep(0.02)
             assert switched, (stream.url, target["url"], old.frames, new.frames)
+            assert recovered, "the switch was admitted but never confirmed by a frame"
             assert stream.stats.source_switches >= 1
             assert stream.stats.frames_discarded_on_switch >= 0
-            assert stream.stats.last_switch_reason.startswith("http://")
+            assert "http://" in stream.stats.last_switch_reason, stream.stats.last_switch_reason
         finally:
             stream.close()
     finally:
@@ -1357,6 +1367,12 @@ def test_the_watchdog_keeps_the_last_verdict_between_ticks():
         stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.05,
                                         resolver=lambda: state["url"], watchdog=60.0)
         try:
+            # An admitted address with no frames is not a valid stream: wait for real input.
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
             base = time.time()
             assert stream.check_source(now=base) is True, "first check: valid"
             state["url"] = ""
@@ -1774,3 +1790,622 @@ def test_an_address_switch_mid_stream_leaves_the_reader_alive():
     assert [e for e in errors if e.exc_type is not None] == [], errors[:1]
 
 
+
+
+# ===========================================================================
+# 最终接线：准入、单一写者、响应重读、发布结果、pending 契约
+# ===========================================================================
+
+# -- 1. business admission is the one that gates business input ------------
+
+def test_a_verified_but_unbound_device_does_not_feed_the_business_pipeline(sandbox):
+    """Verified is not the same as admitted: a device nobody bound may be probed, not shown."""
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    resolution = resolver(sandbox["devices"]).resolve()
+    assert resolution.state == device_registry.STATE_VERIFIED
+    assert resolution.allows_probe, "worth asking"
+    assert not resolution.allows_business_data, "but not the car park's camera"
+
+    import main as vision_main
+    original = device_registry.Resolver
+    try:
+        # Resolver takes the registry, not a path - passing the path made the call raise, and the
+        # empty string it returned on that path would have made this test pass for the wrong reason.
+        device_registry.Resolver = lambda *a, **k: original(
+            device_registry.Registry(sandbox["devices"]))
+        assert vision_main._discovered_stream_url() == "", \
+            "an unbound device must not become the vision input"
+    finally:
+        device_registry.Resolver = original
+
+
+def test_a_bound_device_in_date_is_still_refused_when_its_address_was_taken(sandbox):
+    """The reverse case the review asked for: record still fresh, but the IP is somebody else's."""
+    now = time.time()
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+
+    # A's record is *in date* - verified a second ago - but the address now answers as B.
+    probe_answers = {"10.0.0.5": {"ok": True, "device_id": "esp32-bbbb2222",
+                                  "firmware": "0.3.3", "reason": ""}}
+    original = device_registry.probe_identity
+    device_registry.probe_identity = lambda host, timeout=2.0: probe_answers.get(
+        host, {"ok": False, "device_id": "", "firmware": "", "reason": "no answer"})
+    device_registry.forget_probe("10.0.0.5")
+
+    # Make A look stale so the resolver probes the address (that is the branch that catches it).
+    resolver_ = resolver(sandbox["devices"], now + device_registry.STALE_AFTER_S + 2)
+    try:
+        result = resolver_.resolve(now + device_registry.STALE_AFTER_S + 2)
+        assert result.state == device_registry.STATE_UNKNOWN, result
+        assert result.host == ""
+        assert not result.allows_business_data
+        assert "esp32-bbbb2222" in result.reason
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.5")
+
+
+def test_the_board_poller_will_not_adopt_a_document_without_the_expected_identity():
+    """No device_id in the document is not "probably ours"."""
+    poller = diagnostics.BoardPoller("http://10.0.0.5", timeout=0.5)
+    poller._expected_device_id = "esp32-aaaa1111"
+    document = {"schema": "p0015.diag/1", "source": "board",
+                "identity": {}, "server": {}, "beacon": {}, "camera": {}, "led": {},
+                "gate": {}, "rfid": {}, "mag": {}}
+
+    class Response:
+        def read(self, _n=None):
+            return json.dumps(document).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request as ureq
+    original = ureq.urlopen
+    ureq.urlopen = lambda url, timeout=None: Response()
+    try:
+        poller._fetch("http://10.0.0.5", time.time())
+    finally:
+        ureq.urlopen = original
+        poller.stop()
+    assert poller._document is None, "a document with no identity was adopted"
+    assert "no device_id" in poller._error
+
+
+# -- 2. the resolver does not write the record ----------------------------
+
+def test_the_resolver_never_writes_the_device_record(sandbox):
+    """One writer: the discovery service. A resolving reader must not mutate the file."""
+    # An empty but valid record: nothing provable, so the resolver falls through to the hint and
+    # has to probe it - that is the branch the review was about.
+    with open(sandbox["devices"], "w", encoding="utf-8") as handle:
+        json.dump({"schema": device_registry.SCHEMA, "generation": 0, "devices": {}}, handle)
+    before = open(sandbox["devices"], "rb").read()
+
+    probe_answers = {"10.0.0.77": {"ok": True, "device_id": "esp32-cccc3333",
+                                   "firmware": "0.3.3", "reason": ""}}
+    original = device_registry.probe_identity
+    device_registry.probe_identity = lambda host, timeout=2.0: probe_answers.get(
+        host, {"ok": False, "device_id": "", "firmware": "", "reason": "no answer"})
+    device_registry.forget_probe("10.0.0.77")
+    try:
+        # No binding -> the resolver falls through to the hint/default; make the hint point at
+        # an address that answers, so the probing branch actually runs.
+        with open(sandbox["hint"], "w", encoding="utf-8") as handle:
+            handle.write("http://10.0.0.77/stream")
+        result = resolver(sandbox["devices"]).resolve()
+        assert result.source == "http-probe", result
+        assert result.device_id == "esp32-cccc3333"
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.77")
+
+    after = open(sandbox["devices"], "rb").read()
+    assert after == before, "the resolver wrote to devices.json; the beacon is the only writer"
+
+
+# -- 3. the response is judged against a *fresh* resolution ---------------
+
+def test_the_magnetometer_re_reads_the_target_after_the_response_arrives(monkeypatch):
+    """Comparing against a snapshot taken before the request cannot see a change mid-flight."""
+    import urllib.request as ureq
+    body = json.dumps({"sensors": [{"ch": 0, "reads": 5, "ok": True, "x": 1, "y": 2, "z": 3,
+                                    "ut_per_lsb": 0.1, "field_ut": 40.0}]}).encode()
+    gate = threading.Event()
+
+    class Response:
+        def read(self, _n=None):
+            return body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(ureq, "urlopen", lambda url, timeout=None: (gate.wait(5), Response())[1])
+
+    state = {"allowed": True, "sig": ("esp32-a", "10.0.0.5", 1, "verified", "esp32-a", True)}
+
+    class Res:
+        # Property, like the real Resolution: getattr() on a method would be truthy and the
+        # admission check would pass for the wrong reason.
+        @property
+        def allows_business_data(self):
+            return state["allowed"]
+
+        def signature(self):
+            return state["sig"]
+
+    current = Res()
+    poller = mag_baseline.MagPoller("/api/mag", rate_hz=20, timeout=1.0,
+                                    resolver=lambda: "http://10.0.0.5",
+                                    signature=lambda: current.signature(),
+                                    admission=lambda: current)
+    poller.start()
+    try:
+        time.sleep(0.15)              # request in flight, signature unchanged so far
+        # The target is unbound while the response is on its way.
+        state["allowed"] = False
+        gate.set()                    # response arrives
+        deadline = time.time() + 3
+        while time.time() < deadline and poller.stale_responses == 0:
+            time.sleep(0.02)
+        assert poller.stale_responses >= 1, "a response for a no-longer-admitted target was used"
+        assert poller._readings == {}
+    finally:
+        poller.stop()
+        poller.join(timeout=2)
+
+
+def test_the_magnetometer_judgement_window_expires_with_the_generation():
+    judge = mag_baseline.MagJudge(baseline=None)
+    first = ("esp32-a", "10.0.0.5", 1, "verified", "esp32-a", True)
+    judge.update({}, now=1000.0, signature=first)
+    judge._history = {0: [(1000.0, 55.0)]}
+    second = ("esp32-a", "10.0.0.5", 2, "verified", "esp32-a", True)
+    judge.update({}, now=1001.0, signature=second)
+    assert judge._history == {}, "the window survived a generation change"
+    assert judge.generation_resets == 1
+
+
+# -- 4. a successful UNKNOWN publication is a success ---------------------
+
+class _Stats:
+    def __init__(self):
+        self.connected = False
+        self.url = "http://10.0.0.5/stream"
+        self.last_frame_url = "http://10.0.0.5/stream"
+        self.last_frame_at = time.time() - 30
+        self.frames = 10
+        self.skipped = 0
+        self.decode_failures = 0
+        self.reconnects = 0
+        self.reconnect_failures = 0
+        self.connect_attempts = 1
+        self.connected_since = 0.0
+        self.first_frame_at = time.time() - 60
+        self.source_switches = 1
+        self.last_switch_reason = "no usable address; the current input is not trusted"
+
+    def fps(self):
+        return 0.0
+
+
+def test_a_successful_unknown_publication_is_not_reported_as_a_publish_failure():
+    """The write worked. Saying otherwise made a healthy publisher look broken."""
+    import main
+    import runtime_diag
+    diag = runtime_diag.RuntimeDiagnostics(None)
+    stats = _Stats()
+    diag.note_input_error("input not trusted: no usable address")
+    diag.note_state_write(True, "")
+    document = diag.document(stats)
+    assert document["publish"]["ok"] is True
+    assert document["publish"]["error"] == ""
+    assert "input not trusted" in document["input"]["last_error"], \
+        "the input failure belongs in the input section"
+    assert document["publish"]["failures"] == 0
+
+
+# -- 5. the synchronous pump follows the same tuple contract ---------------
+
+def test_the_synchronous_pump_queues_tuples_and_counts_only_accepted_frames():
+    """_pump_once appended a bare frame while read() unpacked (epoch, frame)."""
+    server = CountingStream()
+    try:
+        stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
+                                        timeout=1.0, threaded=False)
+        try:
+            # Drain a few synchronous reads.
+            for _ in range(3):
+                stream.read()
+                time.sleep(0.1)
+            assert stream.stats.frames > 0, "no frame counted"
+            frames = 0
+            for _ in range(6):
+                if stream.read() is not None:
+                    frames += 1
+                time.sleep(0.05)
+            assert frames > 0, "read() could not hand back a frame from the synchronous pump"
+            with stream._lock:
+                for item in stream._pending:
+                    assert isinstance(item, tuple) and len(item) == 2, item
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_a_rejected_frame_does_not_count_as_a_valid_one():
+    """An old-epoch frame is not input: it must not move the counters that say "frames arrive"."""
+    server = CountingStream()
+    try:
+        stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
+                                        timeout=1.0, resolver=lambda: "")
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            baseline = stream.stats.frames
+            stamp = stream.stats.last_frame_at
+            with stream._lock:
+                stale_epoch = stream._epoch - 1
+            assert stream._accept("not-a-real-frame", stale_epoch) is False
+            assert stream.stats.frames == baseline, "a rejected frame was counted"
+            assert stream.stats.last_frame_at == stamp, "a rejected frame refreshed the frame time"
+            assert stream._frames_from_stale >= 1
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_the_reader_stops_reading_the_old_connection_when_the_target_is_invalid():
+    """Not just "do not return them": stop pulling frames nobody may use."""
+    server = CountingStream()
+    state = {"url": f"http://127.0.0.1:{server.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: state["url"], watchdog=0.0)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            state["url"] = ""
+            assert stream.check_source() is False
+            deadline = time.time() + 2
+            while time.time() < deadline and stream.stats.connected:
+                time.sleep(0.05)
+            assert stream.stats.connected is False, "the old connection is still being read"
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def _load_rfid_presence():
+    """tools/rfid is not a package, so make sure its directory is importable first."""
+    import sys
+    directory = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "tools", "rfid")
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import rfid_presence
+    return rfid_presence
+
+
+# -- 3b. the RFID answer is judged against the target at acceptance ---------
+
+def test_the_rfid_answer_is_not_adopted_when_the_target_moved_in_flight():
+    """The old code passed the *pre-request* signature to update(), comparing it with itself."""
+    import serve
+    rfid_presence = _load_rfid_presence()
+
+    state = {"host": "10.0.0.5", "generation": 1, "allowed": True}
+
+    class Resolver:
+        def resolve(self, now=None):
+            resolution = device_registry.Resolution(state["host"], "beacon-reply",
+                                                   device_registry.STATE_VERIFIED,
+                                                   {"device_id": "esp32-aaa"},
+                                                   bound_id="esp32-aaa")
+            resolution.generation = state["generation"]
+            return resolution
+
+    sources = serve.OverviewSources(resolver=Resolver())
+    sources.presence = rfid_presence.Presence()
+    document = {"frames": 100, "ok": True,
+                "tags": [{"epc": "AAAA", "port": 1, "rssi": -40, "reads": 3}]}
+
+    def answer(_url, timeout=2.0):
+        # The board restarts (new generation) while the request is in flight.
+        state["generation"] = 2
+        return document
+
+    original = serve._http_json
+    serve._http_json = answer
+    try:
+        assert sources.rfid() is None, "an answer from the previous generation was adopted"
+        assert sources.rfid_stale_responses >= 1
+        assert sources.presence.tags == {}, "the previous device's tags survived the move"
+    finally:
+        serve._http_json = original
+        sources._stop.set()
+
+
+def test_the_rfid_answer_is_adopted_when_nothing_moved():
+    import serve
+    rfid_presence = _load_rfid_presence()
+
+    class Resolver:
+        def resolve(self, now=None):
+            return device_registry.Resolution("10.0.0.5", "beacon-reply",
+                                              device_registry.STATE_VERIFIED,
+                                              {"device_id": "esp32-aaa"},
+                                              bound_id="esp32-aaa")
+
+    sources = serve.OverviewSources(resolver=Resolver())
+    sources.presence = rfid_presence.Presence()
+    document = {"frames": 100, "ok": True,
+                "tags": [{"epc": "AAAA", "port": 1, "rssi": -40, "reads": 3}]}
+    original = serve._http_json
+    serve._http_json = lambda url, timeout=2.0: document
+    try:
+        assert sources.rfid() is document
+        assert sources.rfid_stale_responses == 0
+        assert "AAAA" in sources.presence.tags
+    finally:
+        serve._http_json = original
+        sources._stop.set()
+
+
+# -- 3c. the board poller judges its answers at acceptance too -------------
+
+def test_the_board_poller_drops_an_answer_that_arrived_after_the_target_moved():
+    state = {"host": "10.0.0.5", "generation": 1}
+
+    class Resolver:
+        def resolve(self, now=None):
+            return device_registry.Resolution(state["host"], "beacon-reply",
+                                              device_registry.STATE_VERIFIED,
+                                              {"device_id": "esp32-aaa"},
+                                              bound_id="esp32-aaa",
+                                              generation=state["generation"])
+
+    document = {"schema": "p0015.diag/1", "source": "board",
+                "identity": {"device_id": "esp32-aaa"}, "server": {}, "beacon": {},
+                "camera": {}, "led": {}, "gate": {}, "rfid": {}, "mag": {}}
+
+    poller = diagnostics.BoardPoller("http://10.0.0.5", timeout=0.5,
+                                     resolutions=lambda: Resolver().resolve())
+    assert poller.host == "http://10.0.0.5"
+
+    class Response:
+        def read(self, _n=None):
+            return json.dumps(document).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def answer(_url, timeout=None):
+        state["generation"] = 2          # the board restarted mid-request
+        return Response()
+
+    import urllib.request as ureq
+    original = ureq.urlopen
+    ureq.urlopen = answer
+    try:
+        poller._fetch("http://10.0.0.5", time.time())
+    finally:
+        ureq.urlopen = original
+        poller.stop()
+    assert poller.late_responses == 1
+    assert poller._document is None, "an answer from the previous generation was adopted"
+    assert "in flight" in poller._error
+
+
+def test_a_switch_is_not_reported_as_recovered_until_a_frame_arrives():
+    """"Admitted" is about the address; "recovered" is about the stream.
+
+    A board that accepts the connection and sends nothing is exactly the state the reader used to
+    call healthy, because the URL had changed and nothing else was checked.
+    """
+    import socket as _socket
+    import threading as _threading
+
+    live = CountingStream()
+    silent = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    silent.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(4)
+    silent_port = silent.getsockname()[1]
+    stop = _threading.Event()
+    connections = []
+
+    def accept_loop():
+        silent.settimeout(0.2)
+        headers = (b"HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; "
+                   b"boundary=f\r\n\r\n")
+        while not stop.is_set():
+            try:
+                conn, _ = silent.accept()
+            except OSError:
+                continue
+            try:
+                conn.recv(4096)
+                conn.sendall(headers)      # headers only: not a single frame
+            except OSError:
+                pass
+            connections.append(conn)
+
+    thread = _threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    target = {"url": f"http://127.0.0.1:{live.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(target["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: target["url"], watchdog=0.0)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+            assert stream.check_source() is True
+
+            target["url"] = f"http://127.0.0.1:{silent_port}/stream"
+            # The new address is admitted, and it has delivered nothing.
+            assert stream.check_source() is False, \
+                "a switch with no frames was reported as a recovered stream"
+            for _ in range(5):
+                stream.read()
+                time.sleep(0.05)
+            assert stream.check_source() is False, "still no frame from the new target"
+            assert stream.stats.last_switch_reason, "the wait is not explained anywhere"
+        finally:
+            stream.close()
+    finally:
+        stop.set()
+        for conn in connections:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        silent.close()
+        live.close()
+
+
+def test_decoding_a_frame_is_not_the_same_as_accepting_one():
+    """Source-level, because the difference is *where* the counter moves.
+
+    A frame that is decoded and then rejected (old epoch, untrusted target) was never input.
+    Counting it in `_decode` made `last_frame_at` refresh on frames nobody could use, so the
+    diagnostics said "frames are arriving" while the reader was refusing every one of them.
+    """
+    import inspect
+    source = inspect.getsource(camera.MjpegHttpReader._decode)
+    assert "stats.frames" not in source, "_decode still counts frames; counting belongs in _accept"
+    assert "last_frame_at" not in source, "_decode still stamps the frame time"
+    accept = inspect.getsource(camera.MjpegHttpReader._accept)
+    assert "stats.frames" in accept and "last_frame_at" in accept
+    assert "self._admitted" in accept, "_accept does not consult admission"
+    assert "self._confirmed = True" in accept, \
+        "an accepted frame must be what confirms a recovered target"
+
+
+def test_the_overview_does_not_present_an_unbound_device(sandbox):
+    """Worth probing, not worth showing: the overview cards are business data."""
+    import serve
+
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    sources = serve.OverviewSources(resolver=resolver(sandbox["devices"]))
+    try:
+        assert sources._board_base() == "", "an unbound device was presented as the board"
+        bind(sandbox, "esp32-aaaa1111")
+        source = serve.OverviewSources(resolver=resolver(sandbox["devices"]))
+        try:
+            assert source._board_base() == "http://10.0.0.5", \
+                "the bound device is not presented"
+        finally:
+            source._stop.set()
+    finally:
+        sources._stop.set()
+
+
+def test_the_untrusted_input_branch_does_not_report_a_publish_failure():
+    """`publish_error` is about the write; the input failure is an input fact.
+
+    Driving main()'s loop for this branch needs a camera, a state file and a stalled reader, so the
+    wiring is asserted against the shipped source - the same way the pump's lock invariant is. The
+    *semantics* are tested below against the real record_diagnostics().
+    """
+    import inspect
+    import main
+    source = inspect.getsource(main.main)
+    untrusted = source[source.index("if not cam.check_source():"):]
+    untrusted = untrusted[:untrusted.index("continue", untrusted.index("record_diagnostics"))]
+    start = untrusted.index("record_diagnostics(")
+    depth = 0
+    for offset in range(start, len(untrusted)):
+        if untrusted[offset] == "(":
+            depth += 1
+        elif untrusted[offset] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+    call = untrusted[start:offset + 1]
+    assert "publish_error=publish_failure[0]" in call, \
+        "the untrusted branch reports something other than the writer's own error"
+    assert "input not trusted" not in call.split("input_error=")[0], \
+        "the input failure is still being reported as a publish failure"
+    assert "input_error=f\"input not trusted: {reason_now}\"" in call, \
+        "the input failure is not passed on as an input fact"
+
+
+def test_a_specific_input_failure_survives_the_publish():
+    """The published document must carry the reason, not the counters' description of it."""
+    import main
+    import runtime_diag
+    diag = runtime_diag.RuntimeDiagnostics(None)
+    stats = _Stats()
+    main.record_diagnostics(
+        diag, None,
+        got_new_frame=False,
+        stall=999.0,
+        wrote=(1.0, "key"),          # the UNKNOWN document was written and that is a success
+        publish_error="",
+        stats=stats,
+        input_error="input not trusted: no usable address",
+    )
+    document = diag.document(stats)
+    assert document["input"]["last_error"] == "input not trusted: no usable address", \
+        "the generic stall text overwrote the actual reason"
+    assert document["publish"]["ok"] is True
+    assert document["publish"]["error"] == ""
+
+
+def test_without_a_specific_reason_the_counters_still_explain_the_gap():
+    import main
+    import runtime_diag
+    diag = runtime_diag.RuntimeDiagnostics(None)
+    stats = _Stats()
+    main.record_diagnostics(diag, None, got_new_frame=False, stall=999.0, wrote=None,
+                            publish_error="", stats=stats)
+    document = diag.document(stats)
+    assert "no new frame" in document["input"]["last_error"]
+
+
+
+def test_an_explicit_source_does_not_go_through_admission_at_all():
+    """The compatibility path, stated as a test.
+
+    Firmware older than the identity endpoint can never be verified, so it can never be admitted
+    automatically. It stays reachable the only honest way: an operator naming the address, in which
+    case there is nothing to resolve and nothing to refuse.
+    """
+    server = CountingStream()
+    try:
+        stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
+                                        timeout=1.0, resolver=None)
+        try:
+            assert stream.check_source() is True, \
+                "an explicit source must not be admitted or refused"
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+            assert stream.check_source() is True
+        finally:
+            stream.close()
+    finally:
+        server.close()

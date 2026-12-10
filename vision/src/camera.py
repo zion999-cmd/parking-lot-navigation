@@ -179,6 +179,12 @@ class MjpegHttpReader:
         self._last_check = 0.0
         # Remembered between watchdog ticks; see check_source().
         self._last_valid = True
+        # "The target is admitted" and "a frame has arrived since it was admitted" are two facts.
+        # Recovery is only reported when both hold: an admitted address that has not delivered
+        # anything yet is not a recovered stream, and reporting it as one is how the reader used
+        # to look healthy on an address it had just switched to and never heard from.
+        self._admitted = True
+        self._confirmed = False
         # The address a frame was last actually decoded from, as opposed to the one we are
         # asking for. The diagnostics need both.
         self.last_frame_url = ""
@@ -300,6 +306,12 @@ class MjpegHttpReader:
         it, at the cost of at most one frame of extra delay. `stats.skipped` counts what is lost.
         """
         while not self._stop.is_set():
+            if self.resolver is not None and not self._admitted:
+                # Stop reading the old connection entirely: it is producing input nobody may use,
+                # and keeping the socket busy costs the board its single frame slot.
+                self._close("no usable target")
+                self._stop.wait(0.05)
+                continue
             if self._resp is None and not self._reconnect():
                 continue
             with self._lock:
@@ -333,16 +345,7 @@ class MjpegHttpReader:
                 frame = self._decode(jpeg)
                 if frame is None:
                     continue
-                with self._lock:
-                    if epoch != self._epoch or not self._last_valid:
-                        self._frames_from_stale += 1
-                        continue
-                    if len(self._pending) >= MAX_PENDING:
-                        self._pending.popleft()
-                        self.stats.skipped += 1
-                    self._pending.append((epoch, frame))
-                    self.last_frame_url = self.url
-                    self.stats.last_frame_url = self.url
+                self._accept(frame, epoch)
 
     def _decode(self, jpeg: bytes) -> Optional[np.ndarray]:
         if len(jpeg) < 4 or jpeg[:2] != b"\xff\xd8":
@@ -353,10 +356,8 @@ class MjpegHttpReader:
             self.stats.decode_failures += 1
             return None
         self._height, self._width = frame.shape[:2]
-        self.stats.frames += 1
-        self.stats.last_frame_at = time.time()
-        if not self.stats.first_frame_at:
-            self.stats.first_frame_at = self.stats.last_frame_at
+        # Deliberately no counting here: a frame that is decoded and then rejected (old epoch, or
+        # an untrusted target) was never input. See _accept().
         return frame
 
     def read(self) -> Optional[np.ndarray]:
@@ -368,7 +369,7 @@ class MjpegHttpReader:
         """
         if self._thread is None:                    # threaded=False: read inline, one chunk per call
             self._pump_once()
-        if self.resolver is not None and not self._last_valid:
+        if self.resolver is not None and not self._admitted:
             # There is no trustworthy target. The old connection may still be delivering, and
             # its frames must not reach the caller - that is what "not valid input" means for
             # whoever consumes it, not just for the watchdog's return value.
@@ -384,6 +385,9 @@ class MjpegHttpReader:
 
     def _pump_once(self) -> None:
         """One synchronous read, for threaded=False and for the tests."""
+        if self.resolver is not None and not self._admitted:
+            self._close("no usable target")
+            return
         if self._resp is None and not self._reconnect():
             return
         with self._lock:
@@ -407,11 +411,7 @@ class MjpegHttpReader:
                 break
             frame = self._decode(jpeg)
             if frame is not None:
-                with self._lock:
-                    if len(self._pending) >= MAX_PENDING:
-                        self._pending.popleft()
-                        self.stats.skipped += 1
-                    self._pending.append(frame)
+                self._accept(frame, epoch)
 
     def check_source(self, now: Optional[float] = None) -> bool:
         """Actively verify that the current input is still the one we should be reading.
@@ -445,20 +445,66 @@ class MjpegHttpReader:
         if not candidate:
             # Ambiguous, unknown or unbound: the old connection is not a valid input any more,
             # whatever it is still sending.
+            self._admit(False)
             self._set_valid(False, "no usable address; the current input is not trusted")
             self._drop_pending()
             return False
         if candidate == self.url:
+            self._admit(True)
+            if not self._confirmed:
+                # Admitted, but nothing has arrived from it since: this is "waiting", not
+                # "recovered". The next frame turns this into True in _accept().
+                self._set_valid(False, f"waiting for a frame from {self.url}")
+                return False
             self._set_valid(True, "")
             return True
-        self._set_valid(True, f"{self.url} -> {candidate}")
+        self._admit(True, f"{self.url} -> {candidate}")
         self.force_reconnect(candidate)
-        return True
+        # The new address has been admitted and nothing has arrived from it yet.
+        self._set_valid(False, f"{self.url} -> {candidate}")
+        return False
 
     def _set_valid(self, valid: bool, reason: str) -> None:
         self._last_valid = valid
         if reason:
             self.stats.last_switch_reason = reason
+
+    def _admit(self, admitted: bool, reason: str = "") -> None:
+        """Record whether the *target* may be read. Not the same as the stream working."""
+        if admitted != self._admitted:
+            # A new admission has to be confirmed by a frame from that target.
+            self._confirmed = False
+        self._admitted = admitted
+        if not admitted:
+            self._confirmed = False
+        if reason:
+            self.stats.last_switch_reason = reason
+
+    def _accept(self, frame, epoch: int) -> bool:
+        """Queue a frame if it belongs to the current connection and the target is trusted.
+
+        This is where "a valid frame arrived" is decided, and therefore where the counters that
+        describe valid frames move. A rejected frame changes nothing except the rejection count.
+        """
+        with self._lock:
+            if epoch != self._epoch or not self._admitted:
+                self._frames_from_stale += 1
+                return False
+            if not self._confirmed:
+                # First real frame from the admitted target *is* the recovery evidence.
+                self._confirmed = True
+                self._set_valid(True, "")
+            if len(self._pending) >= MAX_PENDING:
+                self._pending.popleft()
+                self.stats.skipped += 1
+            self._pending.append((epoch, frame))
+            self.last_frame_url = self.url
+            self.stats.last_frame_url = self.url
+            self.stats.frames += 1
+            self.stats.last_frame_at = time.time()
+            if not self.stats.first_frame_at:
+                self.stats.first_frame_at = self.stats.last_frame_at
+            return True
 
     def _drop_pending(self) -> None:
         """Throw away frames queued from the previous input.
@@ -475,16 +521,21 @@ class MjpegHttpReader:
     def force_reconnect(self, url: str) -> None:
         """Switch input now: replace the URL, drop buffered frames, close the socket.
 
-        The epoch is bumped under the same lock that guards the queue, so a frame decoded from
-        the old connection either lands before the bump (and is then discarded by read()) or
-        after it (and is refused at enqueue). Either way it never reaches the caller.
+        The socket is closed *before* the epoch is bumped. The other order leaves a window in which
+        the pump reads a frame from the old socket under the new epoch - it captures the epoch and
+        the response under one lock - and that old frame would be admitted as the first frame of
+        the new target, confirming a recovery that never happened.
         """
+        self._close(f"switching to {url}")
         with self._lock:
             self.url = url
             self.stats.url = url
             self._epoch += 1
+            # A new connection is a new claim: nothing has arrived from it yet, so the stream is
+            # not valid again until a frame from this epoch is accepted.
+            self._confirmed = False
+        self._last_valid = False
         self._drop_pending()
-        self._close(f"switching to {url}")
         self.stats.source_switches += 1
         self.stats.last_disconnect_reason = f"switched to {url}"
 
@@ -524,7 +575,15 @@ class MjpegHttpReader:
         # this used to do - is indistinguishable from a dead board.
         candidate = self._resolve_new_url()
         if candidate is not None:
-            self.url = candidate
+            # A different board at the same epoch would let its predecessor's in-flight
+            # frames through.
+            with self._lock:
+                self.url = candidate
+                self.stats.url = candidate
+                self._epoch += 1
+                self._confirmed = False
+            self._last_valid = False
+            self._drop_pending()
             self.stats.source_switches += 1
 
         time.sleep(self.reconnect_delay)

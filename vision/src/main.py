@@ -943,15 +943,22 @@ def _discovered_stream_url() -> str:
     except Exception as exc:                              # noqa: BLE001
         print(f"  could not resolve the camera address: {exc}", file=sys.stderr)
         return ""
-    if not resolution.allows_probe:
-        print(f"  camera: no usable target ({resolution.state}: {resolution.reason})",
+    if not resolution.allows_business_data:
+        # Discovery mode feeds the *business* pipeline, so it needs an admitted target, not just
+        # one worth probing. A candidate or an unbound device may be looked at; it may not be
+        # presented as this car park's camera.
+        print(f"  camera: target not admitted ({resolution.state}: {resolution.reason})",
+              file=sys.stderr)
+        # What to do about it, not just what is wrong. A board that predates the identity
+        # endpoint can never be verified, so it is reachable only as an explicit choice.
+        print("  camera: pass --source http://<board>/stream to use this board deliberately",
               file=sys.stderr)
         return ""
     return resolution.url + "/stream"
 
 
 def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
-                       wrote, publish_error: str, stats) -> None:
+                       wrote, publish_error: str, stats, input_error: str = "") -> None:
     """Record this pass's facts. Called once per loop iteration, by the loop and by tests.
 
     Two rules, both of which the first version broke:
@@ -971,7 +978,12 @@ def record_diagnostics(diag, event_log, *, got_new_frame: bool, stall: float,
         # that, not the string the process was launched with.
         diag.note_connection(stats)
         diag.note_iteration(got_new_frame)
-        if not got_new_frame:
+        if input_error:
+            # The caller knows *why* there was no frame - an untrusted target, say. That is more
+            # useful than the counters' "no frames for N s", and it is what the publish below
+            # writes, so it has to be decided here rather than patched in afterwards.
+            diag.note_input_error(input_error)
+        elif not got_new_frame:
             diag.note_input_error(f"no new frame; re-analysing the cached one "
                                   f"(no frames for {stall:.1f}s)")
         else:
@@ -1571,13 +1583,19 @@ def main() -> int:
                                          vehicle_doc=None, last_key=state_written[1])
                     if forced is not None:
                         state_written[0], state_written[1] = forced
+                    # `publish_error` is about the *write*. The write succeeded - it published an
+                    # UNKNOWN document on purpose - so reporting the input failure there made a
+                    # healthy publisher look broken, and hid the one thing that was wrong.
+                    # The input failure goes where input facts go: input.last_error, which
+                    # record_diagnostics fills from the reader's own reason.
                     record_diagnostics(
                         diag, event_log,
                         got_new_frame=False,
                         stall=STALE_AFTER_S + 1.0,
                         wrote=forced,
-                        publish_error=f"input not trusted: {reason_now}",
+                        publish_error=publish_failure[0],
                         stats=cam.stats,
+                        input_error=f"input not trusted: {reason_now}",
                     )
                     if args.headless:
                         time.sleep(0.05)

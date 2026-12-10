@@ -866,12 +866,14 @@ class OverviewSources:
             # between two samples rather than at the next restart.
             self.poller = mag_baseline.MagPoller(
                 "/api/mag", resolver=lambda: self._board_base(),
-                signature=lambda: self._signature())
+                signature=lambda: self._signature(),
+                admission=lambda: self._resolver.resolve())
             self.poller.start()
         except Exception:                              # noqa: BLE001
             self.poller = None
         self.baseline = mag_baseline.MagBaseline.load(MAG_BASELINE_PATH)
         self.mapping = _load_mapping()
+        self.rfid_stale_responses = 0   # /api/rfid answers discarded because the target moved
         self.judge = mag_baseline.MagJudge(self.baseline)
         # The judgement runs on its own beat, not on page requests: the 1 s window needs several
         # samples, and a page that polls once a second would otherwise show UNKNOWN forever.
@@ -892,11 +894,17 @@ class OverviewSources:
         return resolution.signature()
 
     def _board_base(self) -> str:
-        """Where the board is now, as a base URL, or "" when there is nothing to trust."""
+        """Where the board is now, as a base URL, or "" when its data may not be used.
+
+        This feeds the overview page's magnetometer and RFID cards, which are *business* data:
+        they say what is happening in this car park. So the test is `allows_business_data`, not
+        "is it worth a request" - a candidate address is worth probing and is not worth
+        presenting.
+        """
         resolution = self._resolver.resolve()
         self.board = resolution.url
         self.resolution = resolution
-        return resolution.url if resolution.usable else ""
+        return resolution.url if resolution.allows_business_data else ""
 
     def _tick(self, period=0.25):
         while not self._stop.is_set():
@@ -904,7 +912,8 @@ class OverviewSources:
                 self._board_base()
                 if self.poller is not None and self.judge is not None:
                     now = time.time()
-                    self._states = self.judge.update(self.poller.snapshot(now), now)
+                    self._states = self.judge.update(self.poller.snapshot(now), now,
+                                                     signature=self._signature())
             except Exception:                          # noqa: BLE001
                 pass
             self._stop.wait(period)
@@ -922,12 +931,22 @@ class OverviewSources:
             if self.presence is not None:
                 self.presence.update(None, signature=self._signature())
             return None
-        signature = self._signature()
+        before = self._signature()
         document = _http_json(f"{base}/api/rfid")
+        # Re-read the target *after* the answer arrived. The signature taken before the request
+        # says what we asked; it says nothing about what happened meanwhile, and passing it to
+        # update() compares the old situation with itself.
+        current = self._resolver.resolve()
+        after = current.signature()
+        if not current.allows_business_data or after != before:
+            self.rfid_stale_responses += 1
+            if self.presence is not None:
+                # Not adopted. update(None, after) still performs the generation reset, so the
+                # table is emptied for the new target instead of keeping the old device's tags.
+                self.presence.update(None, signature=after)
+            return None
         if self.presence is not None:
-            # The signature captured *before* the request: if it changed while this was in
-            # flight, the answer describes the previous device and update() discards it.
-            self.presence.update(document, signature=signature)
+            self.presence.update(document, signature=after)
         return document
 
 

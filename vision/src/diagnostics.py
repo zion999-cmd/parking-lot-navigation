@@ -138,6 +138,7 @@ class BoardPoller:
         self._resolutions = resolutions
         self._signature = None             # (device_id, host, generation, state, bound, admitted)
         self._expected_device_id = ""      # who the response must claim to be
+        self.late_responses = 0            # answers discarded because the target moved in flight
         self.refused_reason = ""
         self._observer = observer          # told about every attempt, for the event log
         self._lock = threading.Lock()
@@ -311,6 +312,9 @@ class BoardPoller:
 
     def _fetch(self, host: str, now: float) -> None:
         self._requests += 1
+        # What we believed when the request left. The answer is judged against the state *at
+        # acceptance* as well, because the target can change while the request is in flight.
+        signature_before = self._signature
         self._last_attempt = _monotonic()
         url = f"{host}/api/diag"
         error = ""
@@ -338,19 +342,36 @@ class BoardPoller:
             identity = document.get("identity")
             if isinstance(identity, dict):
                 actual = identity.get("device_id") or ""
-            if expected and actual and actual != expected:
+            changed = ""
+            if self._resolutions is not None:
+                current = self.resolution()
+                if current is None:
+                    changed = "the target is no longer resolvable"
+                elif not current.allows_probe:
+                    changed = f"the target is no longer admitted ({current.state})"
+                elif self._signature is not None and current.signature() != signature_before:
+                    changed = "the target changed while the response was in flight"
+            if changed:
+                self.late_responses += 1
+                self._document = None
+                self._requested_host = ""
+                self._failed_at = now
+                self._error = f"{host}: {changed}"
+                self._observe(host, None, self._error, "")
+                return
+            if expected and actual != expected:
+                # This covers both "answers as somebody else" and "answers with no identity at
+                # all". A response that cannot name the device cannot be adopted as that device's
+                # current observation - being reachable is not being the board we are bound to.
                 self._document = None
                 self._requested_host = ""
                 self._signature = None
                 self._invalid = ""
                 self._failed_at = now
-                self._error = (f"{host} answers as {actual}, not the expected {expected}")
+                self._error = (f"{host} answers as {actual or 'no device_id'}, "
+                               f"not the expected {expected}")
                 self._observe(host, None, self._error, "")
                 return
-            if expected and not actual:
-                # No identity in the document: firmware older than /api/diag's identity
-                # section. Usable, but must not claim to be the bound device.
-                self.refused_reason = "the board reports no device_id (older firmware)"
             self._document = document
             self._requested_host = host
             self._fetched_at = now
@@ -772,6 +793,10 @@ def _address_section(now: float) -> dict:
             "state": resolution.state,
             "device_id": resolution.device_id,
             "usable": resolution.usable,
+            # "usable" answers "may we talk to it"; this answers "may its data be shown as ours".
+            # Both are reported because they differ exactly when it matters: a verified device
+            # nobody bound is fine to poll and wrong to present.
+            "business": resolution.allows_business_data,
             "verified": resolution.verified,
         },
         "devices": devices,

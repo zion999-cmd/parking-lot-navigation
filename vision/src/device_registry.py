@@ -419,19 +419,28 @@ class Resolver:
                           "the compiled-in candidate address, never verified")
 
     def _probe_candidate(self, host: str, source: str, now: float) -> Resolution:
-        """Decide what a candidate address may be used for, by asking who answers there."""
+        """Decide what a candidate address may be used for, by asking who answers there.
+
+        The answer is used for *this* resolution and then forgotten. It is not written to the
+        device record: the record is what the discovery service observed, and it has exactly one
+        writer. A resolver that wrote would mean every reader mutating the file another process
+        owns - the same two-writers problem the record was built to avoid, just quieter.
+        """
         probe = probe_identity_cached(host, now=now)
         if probe.get("ok") and probe.get("device_id"):
-            # It answered as a specific device: record it, so the next resolution is cheap and
-            # the identity is available to everyone.
-            try:
-                Writer().note_device(probe["device_id"], host, "http-probe",
-                                     firmware=probe.get("firmware", ""), now=now,
-                                     verified=True)
-            except OSError:
-                pass
-            device = self.registry.devices().get(probe["device_id"]) or {
-                "device_id": probe["device_id"], "host": host, "source": "http-probe"}
+            device_id = probe["device_id"]
+            known = self.registry.devices().get(device_id) or {}
+            # Admitted for *this* answer only. Anything that wants to treat it as the device's
+            # current state has to wait for the discovery service to record it.
+            device = {
+                "device_id": device_id,
+                "host": host,
+                "source": "http-probe",
+                "firmware": probe.get("firmware") or known.get("firmware") or "",
+                "generation": int(known.get("generation") or 0),
+                "verified_at": now,
+                "probed_only": True,
+            }
             return Resolution(host, "http-probe", STATE_VERIFIED, device,
                               "", generation=int(device.get("generation") or 0))
         return Resolution(host, source, STATE_DISCOVERED,

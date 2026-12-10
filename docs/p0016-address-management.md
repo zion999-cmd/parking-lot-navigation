@@ -439,6 +439,65 @@ LED 链 B（板子取不到文档） | ✅ `mode=dark-stale`、`status=stale`、
 
 ---
 
+## 10d. 结案修正（准入落到生产者，准入在响应接纳时再核对一次）
+
+上一轮把 `allows_business_data` 写进了 `Resolution`，但**生产者仍在用 `allows_probe` / `usable`**
+取业务输入：`main.py` 的 `/stream` 地址、`serve.py` 概览页的地磁与 RFID。判断写好了却没生效，
+等于没有。本轮把五处接线补上，并逐条做了"撤掉修正就失败"的反向验证。
+
+| 位置 | 之前 | 现在 | 为什么 |
+|---|---|---|---|
+| `main.py` `_discovered_stream_url()` | `allows_probe` | `allows_business_data` | 发现模式喂的是**业务**管线，候选地址值得看一眼，不值得当成这场地的相机 |
+| `serve.py` `_board_base()` | `usable` | `allows_business_data` | 概览页的地磁/RFID 卡片是本场地的数据，不是"这台机器能连上谁" |
+| `serve.py` `rfid()` | 把**请求前**的签名交给 `update()` | 响应到达后**重新解析**，比对代次 + 准入 | 用请求前的快照去比对，比的是自己；在途期间换板子看不见 |
+| `diagnostics.py` `BoardPoller._fetch()` | 只比对 `identity.device_id` | 响应接纳时再解析一次：身份、代次、准入，缺一不采纳；计入 `late_responses` | 同一类在途问题，只是消费者不同 |
+| `diagnostics.py` `BoardPoller` 身份缺失 | 无 `device_id` 也算可用 | **不采纳**（"连得上"不等于"是我们的板子"） | 旧固件分支被写成"兼容"，实际是盲接 |
+| `device_registry.py` `Resolver._probe_candidate()` | 探测成功后 `Writer().note_device()` | **不写记录**，只在本次解析里用 | 记录是发现服务的观测，写者只能有一个；读者顺手改文件是"两个写者"换了个安静的样子 |
+
+两个反例（本轮新增用例）：
+
+- **已验证但未绑定**的设备：`allows_probe=True`、`allows_business_data=False` → 不给视觉输入，
+  概览页也不显示。
+- **记录有效但地址已被别人占用**：A 的记录还在有效期内（1 秒前 verified），地址上答话的是 B
+  → 解析返回 `address-taken` 且**不给地址**，业务准入为假。
+
+旧固件（无 `identity` 端点，永远无法 `verified`）的独立路径是**显式地址**：`--source` 时不接
+`resolver`，既不探测也不拒绝（`./start.sh --source http://<board>/stream`）。拒绝信息里会直接给出
+这一行，而不是只说"not admitted"。
+
+### 发布结果与输入失效是两件事
+
+`record_diagnostics(..., publish_error=...)` 只管**写入**结果；`input not trusted` 属于输入事实。
+之前 `main.py` 在没有可信输入的分支里把输入原因塞进 `publish_error`，于是"故意写入了一份 UNKNOWN
+文档"被记成一次**发布失败**——健康的上报器看起来坏了，而真正出问题的地方（输入）反而不显眼。
+
+现在：`publish_error` 只取 `publish_failure[0]`（writer 自己的错误），输入原因走
+`record_diagnostics(..., input_error=f"input not trusted: {reason}")`，由它写进
+`runtime_diag.json` 的 `input.last_error` 并在**同一次** `diag.publish()` 里落盘。
+顺序很重要：`note_input_error()` 之后再 publish 才看得见，否则文档里留下的是计数器那句
+"no new frame for 3.0 s"。
+
+真机对照（未绑定 → 重新绑定，`esp32-14c19f28a1c8 @ 192.168.3.118`）：
+
+| 时刻 | `address.current.business` | `input.last_error` | `publish.ok` | `parking_state.json` |
+|---|---|---|---|---|
+| 未绑定 | `False` | `input not trusted: no usable address; the current input is not trusted` | **`True`**（0 失败） | 48 车位全 `UNKNOWN`，0.6 s 新 |
+| 重新绑定 12 s 后 | `True` | `''` | `True` | 44 空 / 4 占，0.8 s 新 |
+
+### MJPEG 的计数在接纳处，不在解码处
+
+`_decode()` 曾经自己 `stats.frames += 1` 并刷新 `last_frame_at`，于是**被拒绝的旧 epoch 帧**
+也在刷新"有帧到达"——诊断显示每秒 20 帧、消费者实际拿到 0 帧。现在解码只解码，
+计数与时间戳只在 `_accept()` 里、在 epoch 与准入都通过之后移动；`_pump_once()`（非线程后端）
+也走同一条 `_accept()`，不再往队列里塞裸帧（那是 tuple 契约的另一半，之前只修了线程后端）。
+
+恢复的定义也收紧了：**已接纳的地址** + **该地址上真的来了一帧**。`check_source()` 在切换后
+返回 `False`（原因 `waiting for a frame from <url>`），`_accept()` 接受第一帧时才把状态翻成有效。
+顺手补掉一个只有真实线程才会暴露的窗口：`force_reconnect()` 现在**先关连接、再换代次**，
+否则 pump 可能在新代次下读到旧 socket 的帧，把它当成新目标的第一帧、确认一次并未发生的恢复。
+
+---
+
 ## 11. 未验证（HARDWARE BLOCKED）
 
 | 项目 | 状态 |
@@ -482,6 +541,17 @@ import json,sys; print(json.load(sys.stdin)['sections']['address'])"
 # 6) 旧固件兼容（若手上有 0.2.89）
 #    期待: beacon 无 reply；address.current.source == camera-txt 或 default，
 #          state != verified，页面/诊断不声称"已确认身份"
+#          业务输入会被拒绝（vision.log: "camera: target not admitted"），
+#          要走 ./start.sh --source http://<board>/stream 这条显式路径
+
+# 7) 准入与发布语义（约 30 秒，可回退；会让灯带短暂变暗）
+python tools/bind.py --unbind
+#    期待: address.current.business == False
+#          pc.input.last_error 以 "input not trusted" 开头
+#          publish.write_ok == True（写入 UNKNOWN 是成功，不是失败）
+#          out/parking_state.json 48 车位全 UNKNOWN 且仍在刷新
+python tools/bind.py --auto
+#    期待: 12 秒内 business == True、frames 恢复、publish.write_ok == True
 ```
 
 ---
