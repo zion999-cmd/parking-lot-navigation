@@ -150,6 +150,16 @@ class RuntimeDiagnostics:
         else:
             self.cached_frames += 1
 
+    def note_source(self, url: str) -> None:
+        """Keep `source_effective` current.
+
+        It used to be whatever the process started with, which after an address change is a
+        lie: the diagnostics page showed the old address while the reader was talking to the new
+        one. The reader is the only thing that knows, so it reports it.
+        """
+        if url and url != self.source_effective:
+            self.source_effective = url
+
     def note_input_error(self, message: str) -> None:
         """Why the last frame could not be used, if it could not. Empty clears it."""
         self.last_error = message or ""

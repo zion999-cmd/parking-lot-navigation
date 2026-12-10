@@ -18,7 +18,7 @@ static void base(diag_snapshot_t *s)
     memset(s, 0, sizeof(*s));
     s->device_id = "esp32-3c71bfa1b2c3";
     s->discovery_proto = 2;
-    s->firmware = "0.3.0";
+    s->firmware = "0.3.2";
     s->ip = "192.168.3.118";
     s->wifi_state = "connected";
     s->wifi_configured = 1;

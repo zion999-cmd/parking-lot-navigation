@@ -889,6 +889,9 @@ def test_the_address_changes_while_the_server_is_running(tmp_path):
                              board_events_path=str(out / "events_board.json"))
         # Move the resolver under the running collector's feet.
         poller = server.diag_sources["board"]
+        # The production poller resolves through the registry; this test drives an injected
+        # fake board, so the resolution source is replaced as well as the address.
+        poller._resolutions = None
         poller._resolve = lambda: current["host"]
         poller.set_host(first.url)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -89,7 +89,12 @@ if [ -z "$SOURCE" ] && [ -f "$PROJECT/run/camera.txt" ]; then
     SOURCE="$(cat "$PROJECT/run/camera.txt")"
 fi
 if [ -z "$SOURCE" ]; then
+    # A compiled-in candidate, not a discovery result: nothing has confirmed that the board is
+    # there. `./start.sh` writes run/camera.txt from discovery, and the registry
+    # (run/devices.json) holds what actually answered; this is only the last resort.
     SOURCE="http://192.168.3.118/stream"
+    printf 'run.sh: no camera known; using the candidate %s\n' "$SOURCE" >&2
+    printf '        start the stack once (./start.sh) so discovery can find the board\n' >&2
 fi
 
 for arg in "$@"; do

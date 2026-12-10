@@ -57,8 +57,12 @@ import time
 MAGIC = "PARKINGLOT/1"
 REPLY_TAG = " REPLY"
 
-VISION_PORT_DEFAULT = 8010
-OTA_PORT_DEFAULT = 8000
+#: How long a request id stays acceptable. A reply that arrives after this is not evidence that
+#: the device is there *now*, and accepting it would let a delayed or replayed packet refresh a
+#: record. Two beacon periods plus slack.
+REQUEST_TTL_S = 6.0
+#: Bounded set of outstanding request ids, so a long-running process cannot grow one.
+MAX_PENDING = 16
 
 # The board answers each beacon, but a flood of beacons must not become a flood of work on
 # either side. The PC listens at most this often per device.
@@ -69,6 +73,15 @@ MAX_PACKET = 512
 def repo_root() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.dirname(here)
+
+
+def ports():
+    """The PC-side port table. One source: vision/src/service_ports.py."""
+    src = os.path.join(repo_root(), "vision", "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import service_ports                                            # noqa: PLC0415
+    return service_ports
 
 
 def _import_registry():
@@ -190,14 +203,25 @@ def parse_reply(data: bytes) -> dict | None:
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,63}", device_id):
         return None
     proto = payload.get("proto")
-    if not isinstance(proto, int) or proto < 1:
+    if not isinstance(proto, int) or isinstance(proto, bool) or proto < 2 or proto > 2:
+        # Only proto 2 is defined. A future version must be recognised explicitly rather than
+        # read as if it were this one.
+        return None
+    device_type = payload.get("type")
+    if device_type is not None and device_type != "camera":
+        # This installation drives one camera node. A reply claiming to be something else is
+        # not our device, whatever it says its id is.
+        return None
+    request_id = payload.get("req")
+    if request_id is not None and not isinstance(request_id, str):
         return None
     return {
         "device_id": device_id,
         "proto": proto,
-        "type": payload.get("type") if isinstance(payload.get("type"), str) else "camera",
+        "type": "camera",
         "firmware": payload.get("firmware") if isinstance(payload.get("firmware"), str) else "",
         "ip": payload.get("ip") if isinstance(payload.get("ip"), str) else "",
+        "req": request_id or "",
     }
 
 
@@ -221,8 +245,15 @@ class Beacon:
         self.rejected = 0
         self.last_host = ""
         self.last_targets = []
+        self.netmask_unknown = False
+        self.unresolved_rounds = 0
         self._devices = {}                     # device_id -> last record, for change logging
         self._last_reply_at = 0.0
+        self._pending = {}                     # request id -> when it was sent
+        self.last_request_id = ""
+        self.uncorrelated = 0                  # replies refused for bad or stale request ids
+        self.duplicates = 0
+        self._seen_replies = set()
 
         reg = _import_registry()
         self.registry_module = reg
@@ -242,14 +273,30 @@ class Beacon:
     # -- one round --------------------------------------------------------
 
     def current_targets(self) -> list:
-        """Broadcast targets for the network we are on *now*."""
+        """Where to send this beacon: global broadcast, this subnet's broadcast, unicast.
+
+        Recomputed every round, and the unicast list follows the bound device's *current*
+        address - the operator's `--to` is not the only path. A hotspot that filters broadcast
+        leaves unicast as the only way through, and a board that moved needs the new address,
+        not the one somebody typed at start-up.
+
+        An unknown netmask yields **no** directed broadcast rather than an assumed /24: the
+        global broadcast still goes out, so the beacon is not crippled, but we do not pretend to
+        know the subnet.
+        """
         ip = interface_ipv4()
         mask = interface_netmask()
         targets = ["255.255.255.255"]
-        directed = broadcast_for(ip, mask) if ip else ""
-        if directed:
-            targets.append(directed)
+        if mask:
+            directed = broadcast_for(ip, mask) if ip else ""
+            if directed:
+                targets.append(directed)
+        else:
+            self.netmask_unknown = True
         targets.extend(self.extra_targets)
+        bound = self.bound_address()
+        if bound:
+            targets.append(bound)
         # De-duplicate, keep order.
         seen = set()
         unique = []
@@ -259,18 +306,66 @@ class Beacon:
                 unique.append(target)
         return unique
 
-    def payload(self) -> bytes:
+    def bound_address(self) -> str:
+        """The bound device's current address, as a unicast candidate."""
+        reg = self.registry_module
+        bound = reg.Target().device_id()
+        if not bound:
+            return ""
+        device = reg.Registry().devices().get(bound)
+        if not isinstance(device, dict):
+            return ""
+        return device.get("host") or ""
+
+    def payload(self, request_id: Optional[str] = None) -> bytes:
+        """One request packet.
+
+        `req` is a per-round id the device echoes back. It gives the PC a way to say "this
+        reply belongs to a request I actually made, recently" - which is *correlation*, not
+        authentication. A forged reply can carry a valid id; what the id stops is a stale,
+        delayed or unsolicited packet from refreshing a device's record, and it makes duplicate
+        replies detectable.
+        """
         host = interface_ipv4()
         self.last_host = host
+        # No id means no correlation, and an uncorrelatable request is useless: every caller
+        # gets one, including the tests that build a payload by hand.
+        request_id = request_id or self.last_request_id or (
+            f"{int(time.time()*1000):x}-{self.rounds:x}")
+        if request_id:
+            self.last_request_id = request_id
+            self._remember_request(request_id)
+        table = ports()
         return (MAGIC + " " + json.dumps({
             "host": host,                    # for a human reading the log; the source decides
-            "vision_port": VISION_PORT_DEFAULT,
-            "ota_port": OTA_PORT_DEFAULT,
+            "vision_port": table.HTTP_PORT,
+            "ota_port": table.OTA_PORT,
             "proto": 2,
+            "req": request_id,
         }, separators=(",", ":"))).encode("utf-8")
 
-    def send_round(self) -> int:
-        data = self.payload()
+    # -- request correlation ------------------------------------------------
+
+    def _remember_request(self, request_id: str) -> None:
+        now = time.time()
+        self._pending[request_id] = now
+        if len(self._pending) > MAX_PENDING:
+            for key in sorted(self._pending, key=lambda k: self._pending[k])[:-MAX_PENDING]:
+                del self._pending[key]
+
+    def request_is_live(self, request_id: str, now: Optional[float] = None) -> bool:
+        """Whether this request id is one we sent and have not yet aged out."""
+        if not request_id:
+            return False
+        now = now if now is not None else time.time()
+        sent_at = self._pending.get(request_id)
+        if sent_at is None:
+            return False
+        return (now - sent_at) <= REQUEST_TTL_S
+
+    def send_round(self, request_id: Optional[str] = None) -> int:
+        request_id = request_id or f"{int(time.time()*1000):x}-{self.rounds:x}"
+        data = self.payload(request_id)
         self.last_targets = self.current_targets()
         sent = 0
         for target in self.last_targets:
@@ -302,6 +397,18 @@ class Beacon:
             if reply is None:
                 self.rejected += 1
                 continue
+            # Correlation. A reply must name a request we sent recently: an unsolicited one, a
+            # replayed one, or one with a mangled id proves nothing about the device's current
+            # state, so it does not get to refresh the record.
+            if not self.request_is_live(reply.get("req", "")):
+                self.uncorrelated += 1
+                continue
+            # A duplicate reply for the same request id + device is the same evidence twice.
+            seen_key = (reply["device_id"], reply.get("req", ""))
+            if seen_key in self._seen_replies:
+                self.duplicates += 1
+                continue
+            self._seen_replies.add(seen_key)
             self.replies += 1
             self._last_reply_at = time.time()
             record = self.writer.note_device(

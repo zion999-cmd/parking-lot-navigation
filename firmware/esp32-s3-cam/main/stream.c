@@ -776,7 +776,14 @@ esp_err_t stream_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 8;
+    /*
+     * Nine handlers are registered below: /, /stream, /api/ota/check, /api/bench, /api/mag,
+     * /api/rfid, /api/qr-status, /api/camera-diag, /api/diag. The default is 8, and the two
+     * registrations at the end failed silently-ish - each logs one error and carries on, so
+     * GET /api/diag answered 404 on every board that ever ran 0.3.0. Found by finally having a
+     * board to ask; the aggregate diagnostic had never worked in the field.
+     */
+    config.max_uri_handlers = 12;
     config.stack_size = 8192;
     /* Recycle the least recently used connection instead of refusing new ones. */
     config.lru_purge_enable = true;

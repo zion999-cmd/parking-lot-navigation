@@ -329,6 +329,9 @@ TOOL_GROUPS = (
          "python tools/bench/mag_bench.py --host <板子>", "板子在线 + 磁铁/小车", True),
         ("tools/bench/mag_watch.py", "减掉基线后的实时磁力计读数",
          "python tools/bench/mag_watch.py --host <板子> --seconds 120", "板子在线", True),
+        ("tools/bind.py", "选择本安装跟踪哪块板子（绑定/换绑/解绑）；只有它会写 run/target.json",
+         "./tools/bind.py --auto   或   ./tools/bind.py <device_id>",
+         "需要板子已应答过至少一次", True),
         ("tools/mag-test.sh", "地磁测试网页（:8040）：四路卡片、一键建 baseline",
          "./tools/mag-test.sh", "板子在线；独立端口，不与整栈冲突", True),
         ("tools/mag_test_server.py", "上面那个页面的服务端（被 mag-test.sh 调用，一般不用直接跑）",
@@ -577,6 +580,11 @@ def board_resolution(now=None):
     where the answer came from, and the one that did not was the one the overview page used.
     """
     return device_registry.Resolver(now=now).resolve(now)
+
+
+def _board_resolution():
+    """The production resolution: registry + binding, re-read on every call."""
+    return device_registry.Resolver().resolve()
 
 
 def board_address() -> tuple:
@@ -854,7 +862,8 @@ class OverviewSources:
             # The poller asks the resolver itself, so a change of address is picked up
             # between two samples rather than at the next restart.
             self.poller = mag_baseline.MagPoller(
-                "/api/mag", resolver=lambda: self._board_base())
+                "/api/mag", resolver=lambda: self._board_base(),
+                signature=lambda: self._signature())
             self.poller.start()
         except Exception:                              # noqa: BLE001
             self.poller = None
@@ -873,6 +882,11 @@ class OverviewSources:
             self.presence = rfid_presence.Presence()
         except Exception:                              # noqa: BLE001
             self.presence = None
+
+    def _signature(self):
+        """Identity + generation, so the magnetometer cache can tell "same situation" apart."""
+        resolution = self._resolver.resolve()
+        return resolution.signature()
 
     def _board_base(self) -> str:
         """Where the board is now, as a base URL, or "" when there is nothing to trust."""
@@ -958,6 +972,9 @@ def build_diag_sources(server, board_host: str = "", runtime_path: str = None,
     poller = diagnostics.BoardPoller(
         fixed or _board_address(),
         resolve=None if fixed else _board_address,
+        # With a fixed address (tests, or an explicitly pinned board) there is no identity to
+        # key on; otherwise the poller keys its cache on the device and its generation.
+        resolutions=None if fixed else _board_resolution,
         observer=lambda observation: observe_board(server, observation),
     )
     sources = {

@@ -605,6 +605,11 @@ cmd_start() {
     say ""
     cmd_status
     say ""
+    if [ -f "$RUN/target.json" ]; then
+        say "  bound:   $(sed -n 's/.*\"device_id\"[ :]*\"\([^\"]*\)\".*/\1/p' "$RUN/target.json" 2>/dev/null)"
+    elif [ -f "$RUN/devices.json" ]; then
+        say "  bound:   none - \"$(./tools/bind.py 2>/dev/null | sed -n 's/^resolves to: \(.*\)$/\1/p')\""
+    fi
     say "  stop:   ./start.sh stop"
     say "  logs:   ./start.sh logs vision"
 }

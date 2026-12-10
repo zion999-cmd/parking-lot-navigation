@@ -100,6 +100,7 @@ typedef struct {
      * are not synchronised. */
     int64_t document_ts;
 
+    int in_flight;               /* 1 = a poll is running; the stages describe the last完成 pass */
     const char *mode;            /* business / dark-unknown / dark-stale / dark-disabled */
     const char *blank_reason;    /* "" when the output is not dark */
     int bays_known, bays_empty, bays_occupied, bays_unknown, bays_navigation;

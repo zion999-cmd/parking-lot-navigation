@@ -269,16 +269,111 @@ S15 端口一致性 | `test_S15_the_ports_are_declared_once`、`test_S15_an_inco
 
 ---
 
+## 10b. 整改（设备身份绑定与地址切换闭环）
+
+审计通过后的一轮整改，按"生产链路必须真的走通"补齐：
+
+### 目标设备绑定
+
+`run/target.json`（`p0016.target/1`），**只有 `tools/bind.py` 写**。它与 `run/devices.json`
+分开：后者是**观测**（谁在应答、在哪、何时），前者是**决定**（这块场地要跟哪块板子）。
+合在一起就意味着发现服务会重写操作者的选择。
+
+- 没有绑定时，Resolver 只接受"唯一可证明身份的设备"；多台 → `ambiguous`，不选。
+- 有绑定时，**只解析绑定的那台**。A 离线、B 上线、A 记录过期 → 答案永远是"A 不在了"，
+  不是"现在跟 B"。换绑是操作者跑 `./tools/bind.py <id>`。
+- `esp32-unknown` 这类占位 id 拒绝绑定（`is_provable_id`）。
+- `./tools/bind.py --auto` 只在一台可见时成立；多台时**拒绝**并列出候选。
+
+### 请求关联
+
+请求带 `req`（每轮一个），固件原样回传（`copy_request_id`，只允许 `[A-Za-z0-9._-]`，
+非法即不回传）。PC 只接受**自己发过、且未超时（6 秒）**的 id；重复应答按
+`(device_id, req)` 去重。协议版本必须为 2，类型必须为 `camera`。
+
+这是**关联**，不是认证：伪造的应答可以带上有效 id。它挡的是过期/延迟/意外/重复的包，
+以及"看起来像应答就刷新记录"这种懒惰。
+
+### 消费者拿到的是 Resolution，不是 URL
+
+`Resolution` 带 `device_id / host / generation / source / state / bound_id`，以及两个能力判断：
+
+| 判断 | 含义 |
+|---|---|
+`allows_probe` | 值得发 HTTP 请求（verified / discovered / stale） |
+`allows_business_data` | 可以作为**本场地**的数据展示（必须 verified **且** 是绑定设备） |
+
+`BoardPoller` 现在按 `signature() = (device_id, host, generation, state)` 缓存文档：
+签名一变，旧文档立即丢弃；不可探测时返回空地址，不再留着旧地址。
+
+### 视觉主动切换
+
+`MjpegHttpReader.check_source()` 由主循环每次迭代调用（watchdog 节流），不再只依赖
+`_reconnect()`。所以**旧连接仍在供图**时也会切换；切换时清空待消费帧
+（`frames_discarded_on_switch`），只有新地址**解码出帧**才算恢复。`source_effective`
+由 reader 回填，不再是启动时的字符串。
+
+### 代次与观测缓存
+
+| 缓存 | 清理时机 | 保留 |
+|---|---|---|
+地磁 `_readings` | `signature()` 变化（设备或代次） | `_scales`（来自传感器量程，不是样本） |
+`BoardPoller._document` | 签名变化 / 不可探测 | — |
+MJPEG `_pending` | 切换地址 / 不可探测 | 统计计数 |
+baseline / 标定 / 业务配置 | **永不清理** | — |
+
+重启用例：板子重启后 `reads` 从 1 开始，其中"与上一次相同即视为重复"的去重逻辑会因为
+代次变化被清空缓存而重新计数，不会被误判为旧样本。
+
+### 端口
+
+`Beacon.payload()` 从 `service_ports` 取 `HTTP_PORT`/`OTA_PORT`；测试用真实函数 + monkeypatch
+验证非默认端口（9010/9000）会传导到 payload 与二维码。
+
+### 真机验证（板子回来了）
+
+| 项目 | 结果 |
+|---|---|
+| 固件 0.3.2 通过 OTA 刷入 | ✅ `sha256 844b31bf…`，`Firmware 0.3.2 (slot ota_1)` |
+| `GET /api/diag` | ✅ 200 / 2493 B |
+| `GET /api/camera-diag` | ✅ 200 |
+| `identity.device_id` | ✅ `esp32-14c19f28a1c8`（Wi-Fi MAC）|
+| `beacon.replies` / `replies_suppressed` | ✅ 7 / 6（限速生效）|
+| LED pipeline | ✅ 四阶段全 `ok`，`in_flight=false`，`mode=business`，48 车位 44 空 4 占，`rmt.ok=1` |
+| 相机 | ✅ 12.9 fps，`vsync` known，avg 36.0 ms |
+| 地磁 | ✅ `ok`，4 通道 |
+| RFID | `no-data` / `never`（读写器未接，符合桌面状态）|
+| PC 双向发现 | ✅ `run/devices.json`: `esp32-14c19f28a1c8 192.168.3.118 fw 0.3.2 gen 1` |
+| PC 绑定 | ✅ `./tools/bind.py --auto` → `run/target.json` |
+| PC 诊断 `address` 分区 | ✅ `verified` / `beacon-reply` / `device_id` 齐全 |
+| 地址变化传播 | ✅ 手工改记录到 `127.0.0.1`，`generation 1→2`，诊断与 Resolver 同步跟随；改回后恢复 |
+
+### 真机发现的两个固件缺陷（都是这次才有板子能发现的）
+
+1. **`max_uri_handlers = 8` 但注册了 9 个路由** → `/api/camera-diag` 与 `/api/diag` 的注册
+   失败（各打一行错误后继续跑）。**`GET /api/diag` 在 0.3.0 上一直是 404**，聚合诊断从未在
+   现场工作过。→ 改为 12。
+2. **快照在 poll 中途不一致**：`mode` 来自上一次完成的 pass，而 pipeline 已被
+   `begin()` 重置，于是出现"`mode=business` 且四阶段 `not-reached`"这种自相矛盾的读数。
+   → 增加 `led_diag_state_end()`，读侧只报**最后一次完成的 pass**，并带 `in_flight` 标志。
+
+0.3.0 / 0.3.1 都没有 `req` 回传，PC 会按"未关联"拒收它们的应答——这是**有意的**：
+旧固件仍能收到 beacon、LED/QR/OTA 继续工作，只是 PC 端不会把它的应答当成有效发现，
+状态显示为 `camera-txt`/`default` 候选（S11）。
+
+---
+
 ## 11. 未验证（HARDWARE BLOCKED）
 
 | 项目 | 状态 |
 |---|---|
-固件 0.3.0 编译 | ✅ `0x15c630` 字节，应用分区剩余 65% |
-固件 0.3.0 发布/刷入 | ❌ **未发布、未刷入** —— 板子不可达（ARP `incomplete`），按指示未扫描 |
-真机双向发现 | ❌ 未验证。当前所有固件侧结论来自**编译**与**主机测试**（`diag_json_test` 用真实格式化器） |
-热点/访客网络是否转发广播 | ❌ 未验证（审计 §8.3 遗留） |
-两台同类设备的真机歧义场景 | ❌ 未验证（用例用两台 fake device 覆盖了逻辑） |
-ESP32 内存/帧率对比 | ❌ 需要板子 |
+固件 0.3.2 编译 / 发布 / 刷入 | ✅ `0x15c830`，`sha256 844b31bffe451dc852e4030c0342c30e046577300c932953452566a2b1ee3450`，真机 0.3.2 |
+真机双向发现与绑定 | ✅ 见 §10b |
+真机 `/api/diag`、`/api/camera-diag` | ✅ 200 |
+热点/访客网络是否转发广播 | ❌ **仍未验证**（本机在家庭路由器上，无法切换环境） |
+两台同类设备的真机歧义场景 | ❌ 只有一台板子；逻辑用两台 fake device 覆盖 |
+ESP32 内存对比（改前/改后） | ❌ 未做（需要串口日志） |
+`POST /api/bench` 对视觉帧率的影响 | ❌ 未做 |
 
 **主机测试通过 ≠ 硬件验收通过。** 真机验收清单见 §12。
 

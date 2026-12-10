@@ -81,6 +81,27 @@ STATE_UNKNOWN = "unknown"
 #: Two devices of the right type both answered. Not a state to guess from - see Registry.best.
 STATE_AMBIGUOUS = "ambiguous"
 
+TARGET_SCHEMA = "p0016.target/1"
+
+#: Placeholder ids that prove nothing. `esp32-unknown` is what a board reports when it could not
+#: read its own MAC; treating it as an identity would let any such board inherit the binding.
+UNPROVABLE_IDS = ("esp32-unknown", "", "unknown", "esp32-")
+
+
+def target_path() -> str:
+    """Where the operator's choice of target device lives.
+
+    Separate from `devices.json` on purpose. That file is *observation* - what answered, when,
+    where - and has exactly one writer (the discovery service). This file is a *decision*, and
+    decisions are made by a person running a command. Mixing them would mean the discovery
+    service rewriting the operator's choice, or the operator's tool rewriting observations.
+    """
+    return os.path.join(repo_root(), "run", "target.json")
+
+
+def is_provable_id(device_id: str) -> bool:
+    return bool(device_id) and device_id not in UNPROVABLE_IDS and len(device_id) >= 8
+
 
 def repo_root() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
@@ -217,20 +238,63 @@ class Registry:
                 and self.state_of(d, now) in (STATE_VERIFIED, STATE_DISCOVERED)]
 
 
+class Target:
+    """The device this installation is *about*. Read-only here; `tools/bind.py` writes it.
+
+    Why a binding at all: without one, a resolver answering "which board" from "what is
+    currently answering" changes its mind by itself. Board A goes quiet, board B arrives on the
+    same network, and the lights start following B - which is a silent change of target that
+    the operator cannot see and would never have agreed to. A binding makes that a decision
+    somebody has to take.
+    """
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path or target_path()
+
+    def document(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                document = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(document, dict) or document.get("schema") != TARGET_SCHEMA:
+            return {}
+        return document
+
+    def device_id(self) -> str:
+        device_id = self.document().get("device_id") or ""
+        return device_id if is_provable_id(device_id) else ""
+
+    def bound_at(self) -> Optional[float]:
+        stamp = self.document().get("bound_at")
+        return float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else None
+
+    def bound_by(self) -> str:
+        return self.document().get("bound_by") or ""
+
+
 # ---------------------------------------------------------------------------
 # the resolver every consumer uses
 # ---------------------------------------------------------------------------
 
 class Resolution:
-    """Where the board is, what we are basing that on, and how sure we are."""
+    """Where the board is, what we are basing that on, and how sure we are.
+
+    Callers get the identity and the generation as well as the address, because an address
+    alone cannot express "these observations are about a different device now" - and that is
+    exactly the question every consumer has to answer when it holds a cache.
+    """
 
     def __init__(self, host: str = "", source: str = "none", state: str = STATE_UNKNOWN,
-                 device: Optional[dict] = None, reason: str = ""):
+                 device: Optional[dict] = None, reason: str = "",
+                 bound_id: str = "", generation: int = 0):
         self.host = host
         self.source = source
         self.state = state
         self.device = device or {}
         self.reason = reason
+        self.bound_id = bound_id
+        self.generation = generation
 
     @property
     def url(self) -> str:
@@ -248,6 +312,30 @@ class Resolution:
     @property
     def device_id(self) -> str:
         return self.device.get("device_id") or ""
+
+    @property
+    def is_bound_device(self) -> bool:
+        """True when this resolution is about the device the operator chose."""
+        return bool(self.bound_id) and self.device_id == self.bound_id
+
+    @property
+    def allows_business_data(self) -> bool:
+        """Whether observations from this address may be shown as *this installation's* data.
+
+        Only a verified reading of the bound device qualifies: anything else - a candidate, a
+        stale record, an unbound device, an address with no identity behind it - may be probed
+        and displayed as provisional, but must not be presented as the car park's own state.
+        """
+        return self.state == STATE_VERIFIED and self.is_bound_device
+
+    @property
+    def allows_probe(self) -> bool:
+        """Whether it is worth sending an HTTP request there at all."""
+        return bool(self.host) and self.state in (STATE_VERIFIED, STATE_DISCOVERED, STATE_STALE)
+
+    def signature(self) -> tuple:
+        """What a consumer should compare to notice that its cache has gone out of date."""
+        return (self.device_id, self.host, self.generation, self.state)
 
     def __repr__(self) -> str:                                  # pragma: no cover - debugging
         return f"Resolution({self.host!r}, {self.source}, {self.state})"
@@ -273,40 +361,75 @@ class Resolver:
 
     def resolve(self, now: Optional[float] = None) -> Resolution:
         now = now if now is not None else time.time()
+        target = Target()
+        bound_id = target.device_id()
         devices = self.registry.devices()
-        best = self.registry.best(now=now)
-        if best is not None:
-            state = self.registry.state_of(best, now)
-            return Resolution(best.get("host", ""), best.get("source", "registry"),
-                              state, best)
 
-        ambiguous = self.registry.ambiguity(now)
-        if len(ambiguous) > 1:
-            # Do not fall through to the hint: an address that happens to be configured is
-            # not a resolution of "which board", and pretending otherwise would hide the
-            # only fact worth reporting.
+        if bound_id:
+            return self._resolve_bound(bound_id, devices, now)
+
+        # No binding: the installation has never been told which board it is about. Exactly one
+        # provable identity is then the only thing that can be meant.
+        candidates = [d for d in devices.values()
+                      if isinstance(d, dict)
+                      and is_provable_id(d.get("device_id") or "")
+                      and self.registry.state_of(d, now) in (STATE_VERIFIED, STATE_DISCOVERED)]
+        identities = {d.get("device_id") for d in candidates}
+        if len(identities) > 1:
             return Resolution("", "ambiguous", STATE_AMBIGUOUS, {},
-                              f"{len(ambiguous)} devices answered; refusing to choose")
+                              f"{len(identities)} devices answered and none is bound; "
+                              f"run ./tools/bind.py --auto to choose one")
+        if len(candidates) == 1:
+            device = candidates[0]
+            state = self.registry.state_of(device, now)
+            return Resolution(device.get("host", ""), device.get("source", "registry"), state,
+                              device, "", generation=int(device.get("generation") or 0))
 
-        # A device we know about but cannot currently trust: say which and why, rather than
-        # silently falling through to whatever address happens to be configured.
-        stale = [d for d in devices.values()
-                 if isinstance(d, dict) and self.registry.state_of(d, now) == STATE_STALE]
-        if stale:
-            stale.sort(key=lambda d: d.get("verified_at") or 0, reverse=True)
-            device = stale[0]
+        # One known device, but it has gone quiet. Say so - falling through to the hint would
+        # hide the only interesting fact ("the board we know about is not answering").
+        known = [d for d in devices.values()
+                 if isinstance(d, dict) and is_provable_id(d.get("device_id") or "")]
+        if len(known) == 1 and self.registry.state_of(known[0], now) == STATE_STALE:
+            device = known[0]
             return Resolution(device.get("host", ""), "registry-stale", STATE_STALE, device,
-                              "no device has answered recently")
+                              "the only known device has not answered for a while",
+                              generation=int(device.get("generation") or 0))
 
+        # Nothing provable. The hint and the compiled-in default are candidates only.
         hint = _read_hint()
         if hint:
             return Resolution(hint, "camera-txt", STATE_DISCOVERED,
                               {"host": hint, "source": "camera-txt"},
                               "from run/camera.txt; no device has confirmed it")
-
         return Resolution(DEFAULT_HOST, "default", STATE_DISCOVERED,
                           {"host": DEFAULT_HOST, "source": "default"},
                           "the compiled-in candidate address, never verified")
+
+    def _resolve_bound(self, bound_id: str, devices: dict, now: float) -> Resolution:
+        """Resolve *the bound device*, and nothing else.
+
+        This is the whole point of the binding: when A is offline and B answers, the answer is
+        "A is not answering" - never "B is the target now". A change of target is an operator
+        decision, and `./tools/bind.py` is where it is made.
+        """
+        device = devices.get(bound_id)
+        if not isinstance(device, dict):
+            return Resolution("", "bound-missing", STATE_UNKNOWN, {"device_id": bound_id},
+                              f"the bound device {bound_id} has never been seen", bound_id=bound_id)
+        state = self.registry.state_of(device, now)
+        if state in (STATE_VERIFIED, STATE_DISCOVERED):
+            return Resolution(device.get("host", ""), device.get("source", "registry"), state,
+                              device, "", bound_id=bound_id,
+                              generation=int(device.get("generation") or 0))
+        if state == STATE_STALE:
+            return Resolution(device.get("host", ""), "registry-stale", STATE_STALE, device,
+                              f"the bound device {bound_id} has not answered for a while",
+                              bound_id=bound_id,
+                              generation=int(device.get("generation") or 0))
+        return Resolution("", "bound-unusable", STATE_UNKNOWN, device,
+                          f"no usable address for the bound device {bound_id}",
+                          bound_id=bound_id,
+                          generation=int(device.get("generation") or 0))
 
 
 #: The address this project has always used. A candidate, not a finding.

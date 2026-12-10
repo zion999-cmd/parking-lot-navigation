@@ -20,12 +20,28 @@ typedef enum {
 #define LED_STAGE_UNREACHED (-1)
 
 typedef struct {
-    /* state document pipeline */
+    /* state document pipeline, for the pass in progress */
     int http_ok;
     int http_code;
     int json_ok;
     int spots_ok;
     int fresh_ok;
+
+    /*
+     * The same five, as of the last *completed* pass.
+     *
+     * A snapshot taken mid-poll used to show the previous pass's `mode` next to this pass's
+     * freshly reset stages - "business" and "not-reached" at the same time, which cannot both
+     * be true. The reported stages must describe the same moment as the reported output.
+     */
+    int last_http_ok;
+    int last_http_code;
+    int last_json_ok;
+    int last_spots_ok;
+    int last_fresh_ok;
+    int last_route_http_ok;
+    int last_route_ok;
+    int in_flight;               /* 1 = a pass has begun and not finished */
 
     /* the route document: a second request with its own answer */
     int route_http_ok;
@@ -73,6 +89,7 @@ typedef struct {
     int64_t document_ts;
     const char *mode;
     const char *blank_reason;
+    int in_flight;
     int bays_known;
     int bays_empty;
     int bays_occupied;

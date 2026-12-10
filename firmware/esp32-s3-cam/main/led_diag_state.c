@@ -43,6 +43,17 @@ static void reset_pipeline(led_diag_state_t *s)
     s->route_ok = LED_STAGE_UNREACHED;
 }
 
+static void reset_last(led_diag_state_t *s)
+{
+    s->last_http_ok = LED_STAGE_UNREACHED;
+    s->last_http_code = 0;
+    s->last_json_ok = LED_STAGE_UNREACHED;
+    s->last_spots_ok = LED_STAGE_UNREACHED;
+    s->last_fresh_ok = LED_STAGE_UNREACHED;
+    s->last_route_http_ok = LED_STAGE_UNREACHED;
+    s->last_route_ok = LED_STAGE_UNREACHED;
+}
+
 void led_diag_state_init(led_diag_state_t *s)
 {
     if (s == NULL) {
@@ -50,6 +61,7 @@ void led_diag_state_init(led_diag_state_t *s)
     }
     memset(s, 0, sizeof(*s));
     reset_pipeline(s);
+    reset_last(s);
     s->mode = LED_MODE_DISABLED;
     s->last_attempt_us = -1;
     s->last_http_ok_us = -1;
@@ -80,6 +92,24 @@ void led_diag_state_begin(led_diag_state_t *s, int64_t now_us,
      * poll's "json: ok" standing, or the page reports a parse that did not happen this time.
      */
     reset_pipeline(s);
+    s->in_flight = 1;
+}
+
+void led_diag_state_end(led_diag_state_t *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    /* Publish this pass as the completed one, so a reader sees stages and output from the same
+     * moment rather than the output of the last pass next to the stages of this one. */
+    s->last_http_ok = s->http_ok;
+    s->last_http_code = s->http_code;
+    s->last_json_ok = s->json_ok;
+    s->last_spots_ok = s->spots_ok;
+    s->last_fresh_ok = s->fresh_ok;
+    s->last_route_http_ok = s->route_http_ok;
+    s->last_route_ok = s->route_ok;
+    s->in_flight = 0;
 }
 
 void led_diag_state_http(led_diag_state_t *s, int64_t now_us, int ok, int http_code)
@@ -225,13 +255,15 @@ void led_diag_state_read(const led_diag_state_t *s, int64_t now_us, led_diag_out
         return;
     }
     memset(out, 0, sizeof(*out));
-    out->http_ok = s->http_ok;
-    out->http_code = s->http_code;
-    out->json_ok = s->json_ok;
-    out->spots_ok = s->spots_ok;
-    out->fresh_ok = s->fresh_ok;
-    out->route_http_ok = s->route_http_ok;
-    out->route_ok = s->route_ok;
+    /* The completed pass; `in_flight` says whether a newer one is being taken. */
+    out->http_ok = s->last_http_ok;
+    out->http_code = s->last_http_code;
+    out->json_ok = s->last_json_ok;
+    out->spots_ok = s->last_spots_ok;
+    out->fresh_ok = s->last_fresh_ok;
+    out->route_http_ok = s->last_route_http_ok;
+    out->route_ok = s->last_route_ok;
+    out->in_flight = s->in_flight;
     out->last_attempt_ms = age_ms(now_us, s->last_attempt_us);
     out->last_http_ok_ms = age_ms(now_us, s->last_http_ok_us);
     out->last_json_ok_ms = age_ms(now_us, s->last_json_ok_us);

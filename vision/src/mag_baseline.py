@@ -55,7 +55,7 @@ class MagPoller(threading.Thread):
     detector already has a frame budget.
     """
 
-    def __init__(self, url, rate_hz=4.0, timeout=1.5, resolver=None):
+    def __init__(self, url, rate_hz=4.0, timeout=1.5, resolver=None, signature=None):
         """`url` is either a full URL or a path like "/api/mag".
 
         With a `resolver` (a callable returning the current base URL, or "" when there is
@@ -66,6 +66,7 @@ class MagPoller(threading.Thread):
         super().__init__(daemon=True, name="mag-poller")
         self.url = url
         self.resolver = resolver
+        self.signature = signature
         self.period = 1.0 / max(rate_hz, 0.5)
         self.timeout = timeout
         self._stop = threading.Event()
@@ -75,6 +76,8 @@ class MagPoller(threading.Thread):
         self._polls = 0
         self._duplicates = 0
         self._scales = {}
+        self._source_signature = None
+        self.generation_resets = 0
 
     def current_url(self) -> str:
         """The URL for this poll, with the base re-resolved when a resolver was supplied."""
@@ -90,9 +93,35 @@ class MagPoller(threading.Thread):
             return self.url
         return base + self.url
 
+    def _check_source(self) -> None:
+        """Drop cached readings when the device or its address generation changes.
+
+        A rebooted board starts its counters at 1 again. Without this, the duplicate detector
+        (which compares `reads` to the previous sample) would read the fresh counter as a repeat
+        of an old one and skip it - so a restarted board would look like it had stopped
+        reporting. The *scales* are kept: those come from the sensor's configuration, not from a
+        sample.
+        """
+        if self.signature is None:
+            return
+        try:
+            current = self.signature()
+        except Exception:                                # noqa: BLE001
+            return
+        if self._source_signature is None:
+            self._source_signature = current
+            return
+        if current != self._source_signature:
+            self._source_signature = current
+            with self._lock:
+                self._readings = {}
+                self._last_error = None
+                self.generation_resets += 1
+
     # -- thread -------------------------------------------------------------------------
     def run(self):
         while not self._stop.is_set():
+            self._check_source()
             url = self.current_url()
             if not url:
                 # Nothing to trust: do not poll a guess. The readings go stale by

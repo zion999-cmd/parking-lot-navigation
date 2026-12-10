@@ -188,6 +188,9 @@ int diag_json(const diag_snapshot_t *s, char *out, size_t size)
     APPEND("\"fresh\":\"%s\"", _stage(s->led_fresh_ok));
     APPEND("}");
     APPEND(",\"http_code\":%d", s->led_http_code);
+    /* Stages and mode describe the same completed pass; this says whether a newer one is in
+     * progress, so "business + not-reached" cannot be read as a contradiction. */
+    APPEND(",\"in_flight\":%s", s->led_in_flight ? "true" : "false");
     APPEND(",\"route\":{\"http\":\"%s\",\"parsed\":\"%s\"}",
            _stage(s->led_route_http_ok), _stage(s->led_route_ok));
     APPEND(",\"last_attempt_age_ms\":");  n += put_age(out, size, n, s->led_last_attempt_ms);

@@ -110,6 +110,7 @@ typedef struct {
     int led_bays_known, led_bays_empty, led_bays_occupied, led_bays_unknown, led_bays_navigation;
     int led_rmt_ok;                 /* -1 never transmitted, 0 last transmit failed, 1 ok */
     int led_rmt_failures;
+    int led_in_flight;              /* a poll is in progress; the stages describe the last one */
 
     /* -- gate ----------------------------------------------------------- */
     const char *gate_state;         /* off/closed/opening/open/closing */

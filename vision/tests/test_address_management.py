@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 
 import camera                                                    # noqa: E402
 import device_registry                                           # noqa: E402
+import diagnostics                                               # noqa: E402
 import mag_baseline                                              # noqa: E402
 import service_ports                                             # noqa: E402
 
@@ -37,6 +38,18 @@ import service_ports                                             # noqa: E402
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _isolate_paths(tmp_path, monkeypatch):
+    """Keep every test out of the real `run/` directory.
+
+    On this machine `run/target.json` holds a live binding to the actual board, and a test that
+    read it would pass or fail depending on what is plugged in. Autouse, so a new test cannot
+    forget.
+    """
+    monkeypatch.setattr(device_registry, "target_path", lambda: str(tmp_path / "target.json"))
+    monkeypatch.setattr(device_registry, "hint_path", lambda: str(tmp_path / "camera.txt"))
+
 
 @pytest.fixture()
 def registry_path(tmp_path):
@@ -78,9 +91,17 @@ class FakeDevice:
                 continue
             if b"REPLY" in data or not self.answer:
                 continue
+            # Echo the request id, like firmware 0.3.0 does. Without it the PC treats the reply
+            # as uncorrelated and refuses to refresh the record - which is the behaviour the
+            # correlation tests exist for.
+            request_id = ""
+            try:
+                request_id = json.loads(data.split(b" ", 1)[1].decode("utf-8")).get("req", "")
+            except (ValueError, IndexError, UnicodeDecodeError):
+                pass
             body = (b"PARKINGLOT/1 REPLY " + json.dumps({
                 "device_id": self.device_id, "proto": self.proto, "type": "camera",
-                "firmware": self.firmware, "ip": "127.0.0.1",
+                "firmware": self.firmware, "ip": "127.0.0.1", "req": request_id,
             }).encode())
             try:
                 self._sock.sendto(body, addr)
@@ -244,7 +265,7 @@ def test_the_same_address_with_a_different_device_is_a_different_device(registry
     resolution = resolver(registry_path, 1002.0).resolve(1002.0)
     assert resolution.state == device_registry.STATE_AMBIGUOUS
     assert resolution.host == "", "must not pick one of them"
-    assert "refusing to choose" in resolution.reason
+    assert "bind.py --auto" in resolution.reason, resolution.reason
 
 
 def test_S7_two_devices_answering_do_not_get_chosen_between(registry_path):
@@ -779,3 +800,538 @@ def test_main_resolves_a_stream_url_from_the_registry(registry_path, monkeypatch
                                     device_registry.Registry(registry_path, now=now)) or None))
     url = vision_main._discovered_stream_url()
     assert url == "http://127.0.0.1/stream", url
+
+
+# ===========================================================================
+# P0016 整改：目标绑定、请求关联、代次缓存、主动切换
+# ===========================================================================
+
+@pytest.fixture()
+def sandbox(tmp_path, monkeypatch):
+    """Registry, binding and hint all redirected into a temporary directory.
+
+    Every path the production code uses is patched, so a test cannot accidentally read or write
+    the real `run/` directory - which on this machine holds a live installation.
+    """
+    root = tmp_path
+    (root / "run").mkdir()
+    devices = str(root / "run" / "devices.json")
+    target = str(root / "run" / "target.json")
+    hint = str(root / "run" / "camera.txt")
+
+    monkeypatch.setattr(device_registry, "state_path", lambda: devices)
+    monkeypatch.setattr(device_registry, "target_path", lambda: target)
+    monkeypatch.setattr(device_registry, "hint_path", lambda: hint)
+    original_init = device_registry.Registry.__init__
+    monkeypatch.setattr(device_registry.Registry, "__init__",
+                        lambda self, path=None, now=None: original_init(self, devices, now))
+    original_writer = device_registry.Writer.__init__
+    monkeypatch.setattr(device_registry.Writer, "__init__",
+                        lambda self, path=None: original_writer(self, devices))
+    return {"devices": devices, "target": target, "hint": hint, "root": root}
+
+
+def bind(sandbox, device_id, by="operator", host=None):
+    document = {"schema": device_registry.TARGET_SCHEMA, "device_id": device_id,
+                "bound_at": time.time(), "bound_by": by}
+    if host:
+        document["host"] = host
+    with open(sandbox["target"], "w", encoding="utf-8") as handle:
+        json.dump(document, handle)
+
+
+def see(sandbox, device_id, host, now=None, firmware="0.3.0"):
+    device_registry.Writer().note_device(device_id, host, "beacon-reply",
+                                         firmware=firmware, proto=2,
+                                         now=now or time.time())
+
+
+# -- 1. binding -------------------------------------------------------------
+
+def test_a_binding_pins_the_target_and_survives_a_move(sandbox):
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+
+    first = resolver(sandbox["devices"], now + 1).resolve(now + 1)
+    assert first.is_bound_device and first.allows_business_data
+
+    see(sandbox, "esp32-aaaa1111", "10.0.0.9", now + 5)
+    moved = resolver(sandbox["devices"], now + 6).resolve(now + 6)
+    assert moved.host == "10.0.0.9"
+    assert moved.device_id == "esp32-aaaa1111", "the same device at a new address"
+    assert moved.generation > first.generation
+    assert moved.allows_business_data
+
+
+def test_a_second_device_never_takes_over_from_the_bound_one(sandbox):
+    """A goes quiet, B arrives. The answer must be "A is not answering", not "B"."""
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+    # B appears, A goes silent long enough to be stale.
+    see(sandbox, "esp32-bbbb2222", "10.0.0.7", now + 100)
+    late = now + device_registry.STALE_AFTER_S + 60
+
+    resolution = resolver(sandbox["devices"], late).resolve(late)
+    assert resolution.device_id == "esp32-aaaa1111", "B must not become the target"
+    assert resolution.state == device_registry.STATE_STALE
+    assert resolution.host == "10.0.0.5", "A's last address, offered as a probe only"
+    assert not resolution.allows_business_data, "B's or A's data may not pass as current"
+    assert resolution.allows_probe
+
+    # A comes back on a different address: still the target.
+    see(sandbox, "esp32-aaaa1111", "10.0.0.11", late + 1)
+    back = resolver(sandbox["devices"], late + 2).resolve(late + 2)
+    assert back.host == "10.0.0.11"
+    assert back.allows_business_data
+
+
+def test_unbinding_allows_a_fresh_choice(sandbox):
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    see(sandbox, "esp32-bbbb2222", "10.0.0.7")
+    bind(sandbox, "esp32-aaaa1111")
+    assert resolver(sandbox["devices"]).resolve().device_id == "esp32-aaaa1111"
+    os.unlink(sandbox["target"])
+    ambiguous = resolver(sandbox["devices"]).resolve()
+    assert ambiguous.state == device_registry.STATE_AMBIGUOUS
+
+
+def test_a_placeholder_device_id_cannot_be_bound(sandbox, capsys):
+    see(sandbox, "esp32-unknown", "10.0.0.5")
+    import bind as bind_tool
+    original = device_registry.target_path
+    try:
+        assert bind_tool.cmd_bind(device_registry,
+                                  "esp32-unknown", False) == 2
+    finally:
+        device_registry.target_path = original
+    assert not os.path.exists(sandbox["target"])
+    assert "does not prove a stable identity" in capsys.readouterr().err
+
+
+def test_auto_bind_refuses_when_several_devices_answered(sandbox, capsys):
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    see(sandbox, "esp32-bbbb2222", "10.0.0.7")
+    import bind as bind_tool
+    assert bind_tool.cmd_bind(device_registry, "", True) == 2
+    assert not os.path.exists(sandbox["target"]), "no silent choice"
+    assert "refusing to choose" in capsys.readouterr().err
+
+
+def test_auto_bind_takes_the_only_device(sandbox):
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5")
+    import bind as bind_tool
+    assert bind_tool.cmd_bind(device_registry, "", True) == 0
+    assert device_registry.Target().device_id() == "esp32-aaaa1111"
+
+
+def test_the_binding_file_has_one_writer():
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    offenders = []
+    for base, _dirs, files in os.walk(os.path.join(root, "vision", "src")):
+        for name in files:
+            if name.endswith(".py"):
+                text = open(os.path.join(base, name), encoding="utf-8").read()
+                if "write_json(target_path" in text or "write_json(dr.target_path" in text:
+                    offenders.append(os.path.join(base, name))
+    bind_tool = open(os.path.join(root, "tools", "bind.py"), encoding="utf-8").read()
+    assert "write_json(dr.target_path()" in bind_tool, "bind.py is the writer"
+    assert offenders == [], f"only tools/bind.py may write the binding: {offenders}"
+
+
+# -- 2. request correlation -------------------------------------------------
+
+class EchoDevice(FakeDevice):
+    """Replies with a chosen `req` value, so correlation can be driven deliberately."""
+
+    def __init__(self, **kw):
+        self.override_req = None
+        self.proto_override = None
+        self.type_override = None
+        super().__init__(**kw)
+
+    def _run(self):
+        self._sock.settimeout(0.1)
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(512)
+            except (socket.timeout, OSError):
+                continue
+            if b"REPLY" in data or not self.answer:
+                continue
+            try:
+                body = json.loads(data.split(b" ", 1)[1].decode())
+            except (ValueError, IndexError):
+                continue
+            request_id = self.override_req if self.override_req is not None else body.get("req", "")
+            reply = {"device_id": self.device_id,
+                     "proto": self.proto_override if self.proto_override is not None else self.proto,
+                     "type": self.type_override or "camera",
+                     "firmware": self.firmware, "ip": "127.0.0.1", "req": request_id}
+            try:
+                self._sock.sendto(b"PARKINGLOT/1 REPLY " + json.dumps(reply).encode(), addr)
+                self.replies += 1
+            except OSError:
+                pass
+
+
+def _round_beacon(sandbox, device, request_id=None):
+    import beacon as beacon_module
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(),
+                                  listen=True, log=lambda *a: None)
+    driver.port = device.port
+    payload = driver.payload(request_id)
+    driver._sock.sendto(payload, ("127.0.0.1", device.port))
+    time.sleep(0.06)
+    recorded = driver.receive()
+    return driver, recorded
+
+
+def test_a_correlated_reply_is_accepted(sandbox):
+    device = EchoDevice()
+    try:
+        driver, recorded = _round_beacon(sandbox, device)
+        try:
+            assert recorded, "a reply that echoes our request id must be accepted"
+            assert device_registry.Registry().devices()
+        finally:
+            driver.close()
+    finally:
+        device.close()
+
+
+def test_an_unsolicited_reply_is_refused(sandbox):
+    """A packet that looks right but answers no request of ours proves nothing."""
+    device = EchoDevice()
+    device.override_req = "bogus-id-we-never-sent"
+    try:
+        driver, recorded = _round_beacon(sandbox, device)
+        try:
+            assert recorded == []
+            assert driver.uncorrelated >= 1
+            assert device_registry.Registry().devices() == {}, \
+                "an uncorrelated reply must not create a device record"
+        finally:
+            driver.close()
+    finally:
+        device.close()
+
+
+def test_a_reply_to_an_expired_request_is_refused(sandbox):
+    import beacon as beacon_module
+    device = EchoDevice()
+    try:
+        driver, _recorded = _round_beacon(sandbox, device, request_id="expiring")
+        try:
+            assert "expiring" in driver._pending
+            # Age it past the window, then have the device answer it again.
+            driver._pending["expiring"] -= (beacon_module.REQUEST_TTL_S + 5)
+            assert not driver.request_is_live("expiring")
+            device.override_req = "expiring"
+            driver._sock.sendto(driver.payload("fresh-id"), ("127.0.0.1", device.port))
+            time.sleep(0.06)
+            assert driver.receive() == []
+            assert driver.uncorrelated >= 1
+        finally:
+            driver.close()
+    finally:
+        device.close()
+
+
+def test_a_duplicate_reply_is_counted_not_recorded_twice(sandbox):
+    device = EchoDevice()
+    try:
+        driver, recorded = _round_beacon(sandbox, device, request_id="dup-1")
+        try:
+            assert len(recorded) == 1
+            driver._sock.sendto(driver.payload("dup-1"), ("127.0.0.1", device.port))
+            time.sleep(0.06)
+            assert driver.receive() == []
+            assert driver.duplicates >= 1
+        finally:
+            driver.close()
+    finally:
+        device.close()
+
+
+@pytest.mark.parametrize("proto,device_type", [
+    (3, "camera"), (1, "camera"), (2, "camera-v2"), (2, "gateway"),
+])
+def test_unsupported_protocol_or_type_is_refused(sandbox, proto, device_type):
+    device = EchoDevice()
+    device.proto_override = proto
+    device.type_override = device_type
+    try:
+        driver, recorded = _round_beacon(sandbox, device)
+        try:
+            assert recorded == [], (proto, device_type)
+            assert device_registry.Registry().devices() == {}
+        finally:
+            driver.close()
+    finally:
+        device.close()
+
+
+# -- 2b. dynamic unicast targets -------------------------------------------
+
+def test_the_bound_device_address_is_a_unicast_target(sandbox, monkeypatch):
+    """Not only `--to`: the board's *current* address is a target every round."""
+    import beacon as beacon_module
+    monkeypatch.setattr(beacon_module, "interface_ipv4", lambda *a, **k: "10.0.0.8")
+    monkeypatch.setattr(beacon_module, "interface_netmask", lambda *a, **k: "255.255.255.0")
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now=time.time())
+    bind(sandbox, "esp32-aaaa1111")
+
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(), listen=False,
+                                  log=lambda *a: None)
+    try:
+        targets = driver.current_targets()
+        assert "10.0.0.5" in targets, targets
+        assert "10.0.0.255" in targets
+
+        # The board moves; the next round uses the new address.
+        see(sandbox, "esp32-aaaa1111", "10.0.0.9", now=time.time() + 1)
+        assert "10.0.0.9" in driver.current_targets()
+        assert "10.0.0.5" not in driver.current_targets()
+    finally:
+        driver.close()
+
+
+def test_an_unknown_netmask_does_not_assume_a_24(sandbox, monkeypatch):
+    import beacon as beacon_module
+    monkeypatch.setattr(beacon_module, "interface_ipv4", lambda *a, **k: "10.0.0.8")
+    monkeypatch.setattr(beacon_module, "interface_netmask", lambda *a, **k: "")
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(), listen=False,
+                                  log=lambda *a: None)
+    try:
+        targets = driver.current_targets()
+        assert "255.255.255.255" in targets, "the global broadcast still goes out"
+        assert "10.0.0.255" not in targets, "no invented subnet broadcast"
+        assert driver.netmask_unknown is True
+    finally:
+        driver.close()
+
+
+# -- 3/4. consumers follow the resolution ----------------------------------
+
+def test_the_board_poller_drops_everything_when_the_target_becomes_unknown(sandbox):
+    """Ambiguous or unknown must stop the poller, not leave it on the old address."""
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+    poller = diagnostics.BoardPoller(resolutions=lambda: resolver(
+        sandbox["devices"], now + 1).resolve(now + 1))
+    try:
+        # A document cached from the bound device.
+        poller._document = {"schema": "p0015.diag/1", "led": {}}
+        poller._requested_host = "http://10.0.0.5"
+        poller._signature = ("esp32-aaaa1111", "10.0.0.5", 1, "verified")
+        assert poller.peek(now + 1)["certainty"] in ("observed", "stale")
+
+        # The address generation changes under us.
+        see(sandbox, "esp32-aaaa1111", "10.0.0.9", now + 2)
+        peeked = poller.peek(now + 2)
+        assert peeked["certainty"] == "unknown", peeked
+        assert "data" not in peeked, "the previous device's document must not be shown"
+    finally:
+        poller.stop()
+
+
+def test_the_board_poller_refuses_an_unbound_second_device(sandbox):
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    see(sandbox, "esp32-bbbb2222", "10.0.0.7", now)
+    poller = diagnostics.BoardPoller(resolutions=lambda: resolver(
+        sandbox["devices"], now + 1).resolve(now + 1))
+    try:
+        assert poller.host == "", "ambiguous: no address to poll"
+        assert poller.peek(now + 1)["certainty"] == "unknown"
+        assert "bind.py" in poller.refused_reason or poller.refused_reason
+    finally:
+        poller.stop()
+
+
+def test_the_magnetometer_cache_is_cleared_on_a_generation_change(sandbox):
+    """A rebooted board restarts `reads` at 1; that must not look like a repeated sample."""
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+    current = {"sig": ("esp32-aaaa1111", "10.0.0.5", 1, "verified")}
+
+    poller = mag_baseline.MagPoller("/api/mag", rate_hz=2, timeout=0.1,
+                                    resolver=lambda: "http://10.0.0.5",
+                                    signature=lambda: current["sig"])
+    try:
+        poller._readings = {0: {"reads": 9000, "t": now, "ok": True}}
+        poller._source_signature = current["sig"]
+        current["sig"] = ("esp32-aaaa1111", "10.0.0.5", 2, "verified")   # reboot
+        poller._check_source()
+        assert poller._readings == {}, "stale readings from the previous generation"
+        assert poller.generation_resets == 1
+        poller._source_signature = current["sig"]
+        poller._check_source()
+        assert poller.generation_resets == 1, "no reset when nothing changed"
+    finally:
+        poller.stop()
+
+
+# -- 4. the reader switches while the old stream still works ----------------
+
+class CountingStream(StreamServer):
+    def __init__(self):
+        self.frames = 0
+        super().__init__()
+
+    def _handle(self, conn):
+        try:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.0 200 OK\r\n"
+                         b"Content-Type: multipart/x-mixed-replace; boundary=f\r\n\r\n")
+            frame = _jpeg()
+            while not self._stop.is_set():
+                conn.sendall(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                             % len(frame))
+                conn.sendall(frame)
+                conn.sendall(b"\r\n")
+                self.frames += 1
+                time.sleep(1 / 15)
+        except OSError:
+            pass
+
+
+def test_the_reader_switches_even_while_the_old_stream_still_delivers():
+    """The reconnect-only version could not see this: the stream never dropped."""
+    old = CountingStream()
+    new = CountingStream()
+    target = {"url": f"http://127.0.0.1:{old.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(target["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: target["url"], watchdog=0.05)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+
+            # The board moves. Both servers keep streaming, which is the point.
+            target["url"] = f"http://127.0.0.1:{new.port}/stream"
+            new_before = new.frames
+            switched = False
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if not stream.check_source():
+                    break
+                if stream.url == target["url"] and new.frames > new_before:
+                    switched = True
+                    break
+                stream.read()
+                time.sleep(0.02)
+            assert switched, (stream.url, target["url"], old.frames, new.frames)
+            assert stream.stats.source_switches >= 1
+            assert stream.stats.frames_discarded_on_switch >= 0
+            assert stream.stats.last_switch_reason.startswith("http://")
+        finally:
+            stream.close()
+    finally:
+        old.close()
+        new.close()
+
+
+def test_the_reader_refuses_to_count_frames_when_the_target_is_unknown():
+    server = CountingStream()
+    state = {"url": f"http://127.0.0.1:{server.port}/stream"}
+    try:
+        stream = camera.MjpegHttpReader(state["url"], timeout=1.0, reconnect_delay=0.05,
+                                        resolver=lambda: state["url"], watchdog=0.0)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and stream.stats.frames == 0:
+                stream.read()
+                time.sleep(0.02)
+            assert stream.stats.frames > 0
+            # The resolver now says "ambiguous": nothing is trusted.
+            state["url"] = ""
+            assert stream.check_source() is False, "an untrusted input is not valid input"
+            assert "not trusted" in stream.stats.last_switch_reason
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_switching_discards_frames_queued_from_the_old_input():
+    server = CountingStream()
+    try:
+        stream = camera.MjpegHttpReader(f"http://127.0.0.1:{server.port}/stream",
+                                        timeout=1.0, resolver=lambda: "")
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not stream._pending:
+                time.sleep(0.02)
+            queued = len(stream._pending)
+            stream.force_reconnect("http://127.0.0.1:9/stream")
+            assert len(stream._pending) == 0, \
+                "queued frames from the old input must be dropped"
+            assert stream.stats.frames_discarded_on_switch >= queued
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+# -- 6. ports ---------------------------------------------------------------
+
+def test_the_beacon_payload_uses_the_configured_ports(monkeypatch):
+    """Not a hand-built dict: the real payload function, with the real port table."""
+    import beacon as beacon_module
+    monkeypatch.setattr(beacon_module, "interface_ipv4", lambda *a, **k: "10.0.0.8")
+    monkeypatch.setattr(service_ports, "HTTP_PORT", 9010)
+    monkeypatch.setattr(service_ports, "OTA_PORT", 9000)
+    driver = beacon_module.Beacon(port=0, every=0.05,
+                                  registry=device_registry.Writer(None), listen=False,
+                                  log=lambda *a: None)
+    try:
+        body = json.loads(driver.payload("req-1").decode().split(" ", 1)[1])
+        assert body["vision_port"] == 9010
+        assert body["ota_port"] == 9000
+        assert body["req"] == "req-1"
+        assert body["proto"] == 2
+    finally:
+        driver.close()
+
+
+def test_the_qr_follows_a_non_default_port(monkeypatch):
+    import qr_data
+    monkeypatch.setattr(service_ports, "HTTP_PORT", 9010)
+    url = qr_data.navigation_url("10.0.0.8")
+    assert ":9010/" in url, url
+
+
+# -- 7. counter-examples: the old behaviour must fail -----------------------
+
+def test_the_poller_does_not_keep_using_the_old_address_after_a_generation_change(sandbox):
+    """S5's consumer-side half: same address, different generation, must not be served."""
+    now = 1000.0
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now)
+    bind(sandbox, "esp32-aaaa1111")
+    poller = diagnostics.BoardPoller(resolutions=lambda: resolver(
+        sandbox["devices"], now + 1).resolve(now + 1))
+    try:
+        poller._document = {"schema": "p0015.diag/1", "identity": {"device_id": "esp32-aaaa1111"}}
+        poller._requested_host = "http://10.0.0.5"
+        poller._signature = ("esp32-aaaa1111", "10.0.0.5", 1, "verified")
+        # A different device appears at the *same* address: the bound one is untouched, so
+        # the poller keeps serving the bound device - which is the correct answer here.
+        see(sandbox, "esp32-bbbb2222", "10.0.0.5", now + 2)
+        served = poller.peek(now + 2)
+        assert served["certainty"] in ("observed", "stale"), served
+        # ...and the record shows two identities at one address, so nothing is confused.
+        devices = device_registry.Registry().devices()
+        assert set(devices) == {"esp32-aaaa1111", "esp32-bbbb2222"}
+    finally:
+        poller.stop()

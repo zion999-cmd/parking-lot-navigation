@@ -53,7 +53,11 @@ void led_diag_state_output(led_diag_state_t *state, int mode, int known, int emp
 /* The wire. -1 means never attempted; that is never reported as success. */
 void led_diag_state_rmt(led_diag_state_t *state, int ok);
 
-/* Take a consistent copy and derive the blank reason from the copy. */
+/* Mark the pass finished and publish its stages. Call after output/rmt, and on every
+ * failure branch - a pass that never ends leaves the reader looking at the previous one. */
+void led_diag_state_end(led_diag_state_t *s);
+
+/* Take a consistent copy of the last *completed* pass and derive the blank reason. */
 void led_diag_state_read(const led_diag_state_t *state, int64_t now_us, led_diag_out_t *out);
 
 const char *led_diag_mode_name(int mode);

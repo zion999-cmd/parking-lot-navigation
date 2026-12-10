@@ -161,6 +161,7 @@ static void fill_snapshot(diag_snapshot_t *s)
     s->led_bays_navigation = l.bays_navigation;
     s->led_rmt_ok = l.rmt_ok;
     s->led_rmt_failures = l.rmt_failures;
+    s->led_in_flight = l.in_flight;
     snprintf(s->led_url, sizeof(s->led_url), "%s", l.url);
     snprintf(s->led_route_url, sizeof(s->led_route_url), "%s", l.route_url);
 

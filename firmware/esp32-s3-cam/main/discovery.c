@@ -155,7 +155,48 @@ void discovery_device_id(char *out, size_t size)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-static void send_reply(int sock, const struct sockaddr_in *to)
+/* Pull the request id out of a request payload, if it carries one. Bounded and strict: the
+ * value is echoed back verbatim, so it must not be able to grow the reply or contain a quote. */
+static void copy_request_id(const char *payload, char *out, size_t size)
+{
+    const char *key = strstr(payload, "\"req\"");
+    out[0] = '\0';
+    if (key == NULL || size < 2) {
+        return;
+    }
+    const char *colon = strchr(key, ':');
+    if (colon == NULL) {
+        return;
+    }
+    const char *p = colon + 1;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p != '"') {
+        return;
+    }
+    p++;
+    size_t n = 0;
+    while (*p != '\0' && *p != '"' && n < size - 1) {
+        char c = *p;
+        /* Only characters a request id is made of; anything else is a malformed request and
+         * is dropped rather than echoed. */
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              c == '-' || c == '_' || c == '.')) {
+            out[0] = '\0';
+            return;
+        }
+        out[n++] = c;
+        p++;
+    }
+    if (*p != '"') {
+        out[0] = '\0';
+        return;
+    }
+    out[n] = '\0';
+}
+
+static void send_reply(int sock, const struct sockaddr_in *to, const char *request_id)
 {
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
@@ -181,8 +222,9 @@ static void send_reply(int sock, const struct sockaddr_in *to)
     int n = snprintf(body, sizeof(body),
                      "%s" DISCOVERY_REPLY_TAG
                      " {\"device_id\":\"%s\",\"proto\":%d,\"type\":\"camera\","
-                     "\"firmware\":\"%s\",\"ip\":\"%s\"}",
-                     MAGIC, id, DISCOVERY_PROTO, ota_running_version(), ip);
+                     "\"firmware\":\"%s\",\"ip\":\"%s\",\"req\":\"%s\"}",
+                     MAGIC, id, DISCOVERY_PROTO, ota_running_version(), ip,
+                     request_id ? request_id : "");
     if (n <= 0 || n >= (int)sizeof(body)) {
         return;                               /* never send half a reply */
     }
@@ -251,7 +293,11 @@ static void discovery_task(void *arg)
             char ip[INET_ADDRSTRLEN] = "";
             inet_ntoa_r(from.sin_addr, ip, sizeof(ip));
             note_beacon(ip, buf, n);
-            send_reply(sock, &from);
+            /* Echo the request id. The PC uses it to tell a reply to *its* request from a
+             * packet that merely looks like one - correlation, not authentication. */
+            char request_id[40];
+            copy_request_id(buf + sizeof(MAGIC) - 1, request_id, sizeof(request_id));
+            send_reply(sock, &from, request_id);
         }
     }
 }

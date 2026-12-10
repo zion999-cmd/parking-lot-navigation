@@ -123,10 +123,21 @@ class BoardPoller:
 
     def __init__(self, host: str = "", timeout: float = 2.0,
                  resolve: Optional[Callable[[], str]] = None,
-                 observer: Optional[Callable[[dict], None]] = None):
+                 observer: Optional[Callable[[dict], None]] = None,
+                 resolutions: Optional[Callable[[], object]] = None):
+        """`resolutions` returns a device_registry.Resolution; preferred over `resolve`.
+
+        A bare host string cannot say "these observations are about a different device now",
+        which is the question the cache has to answer. With a Resolution the poller keys its
+        cache on the identity and the address generation, so a board that is replaced at the
+        same address does not inherit the old one's readings.
+        """
         self._host = (host or "").rstrip("/")
         self.timeout = timeout
         self._resolve = resolve
+        self._resolutions = resolutions
+        self._signature = None             # (device_id, host, generation, state)
+        self.refused_reason = ""
         self._observer = observer          # told about every attempt, for the event log
         self._lock = threading.Lock()
         self._document: Optional[dict] = None
@@ -144,9 +155,39 @@ class BoardPoller:
 
     # -- address lifecycle --------------------------------------------------
 
+    def resolution(self):
+        """The current device resolution, or None when nothing else can provide one."""
+        if self._resolutions is None:
+            return None
+        try:
+            return self._resolutions()
+        except Exception as exc:                          # noqa: BLE001 - resolution must not kill a poll
+            self.refused_reason = f"resolution failed: {type(exc).__name__}: {exc}"
+            return None
+
     @property
     def host(self) -> str:
-        """The address in use. Re-resolved from the discovery cache on every read."""
+        """The address in use. Re-resolved on every read."""
+        if self._resolutions is not None:
+            resolution = self.resolution()
+            if resolution is None:
+                return ""
+            signature = resolution.signature()
+            if self._signature is not None and signature != self._signature:
+                # Identity, address or generation changed: the cached document belongs to the
+                # previous situation and must not be presented as this one's.
+                self._document = None
+                self._requested_host = ""
+                self.address_changes += 1
+            self._signature = signature
+            if not resolution.allows_probe:
+                # Ambiguous, unknown or unbound: do not keep talking to an address we cannot
+                # vouch for, and do not keep showing what it said.
+                self._document = None
+                self._requested_host = ""
+                self.refused_reason = resolution.reason or resolution.state
+                return ""
+            return resolution.url or ""
         if self._resolve is not None:
             try:
                 fresh = (self._resolve() or "").rstrip("/")
@@ -216,9 +257,10 @@ class BoardPoller:
                 # The address moved while we were holding readings from the old device.
                 self._document = None
                 self._requested_host = ""
-            if not self.running and self._last_attempt == 0.0:
-                # No collector and never tried: say so, rather than pretending the silence
-                # is a healthy board that happens to have no data.
+            if (self._document is None and not self.running
+                    and self._last_attempt == 0.0):
+                # No collector, never tried, and nothing cached: say so, rather than pretending
+                # the silence is a healthy board that happens to have no data.
                 return self._unknown("the background collector has not run yet")
             return self._describe(now)
 

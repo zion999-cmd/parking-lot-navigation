@@ -321,6 +321,17 @@ static int parse_order(void)
  * does this a handful of times per pass, so a mutex is cheaper than a critical section and
  * safer than a bare write shared with the HTTP task.
  */
+static void led_diag_end(void)
+{
+    if (s_diag_lock != NULL) {
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+    }
+    led_diag_state_end(&s_diag);
+    if (s_diag_lock != NULL) {
+        xSemaphoreGive(s_diag_lock);
+    }
+}
+
 static void led_diag_begin(const char *state_url, const char *route_url)
 {
     if (s_diag_lock != NULL) {
@@ -841,6 +852,8 @@ static void led_task(void *arg)
              * previous pass's answers: "we could not ask" is not "the fetch failed". */
             led_diag_begin(NULL, NULL);
             led_diag_output(LED_MODE_STALE, 0, 0, 0, 0, 0);
+            led_diag_end();
+            led_diag_end();
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -981,6 +994,7 @@ static void led_task(void *arg)
             led_diag_output(lit == 0 ? LED_MODE_DARK_UNKNOWN : LED_MODE_BUSINESS,
                             found, s_counts.empty, s_counts.occupied,
                             s_counts.unknown, s_counts.navigation);
+            led_diag_end();
             log_changes();
             log_bays_found(found);
             s_status = LED_OK;
@@ -1084,6 +1098,7 @@ void led_diag(led_diag_t *out)
     out->last_spots_ok_ms = copy.last_spots_ok_ms;
     out->document_ts_changed_ms = copy.document_ts_changed_ms;
     out->document_ts = copy.document_ts;
+    out->in_flight = copy.in_flight;
     out->mode = copy.mode;
     out->blank_reason = copy.blank_reason;
     out->bays_known = copy.bays_known;

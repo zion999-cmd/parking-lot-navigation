@@ -51,6 +51,7 @@ int main(void)
     led_diag_state_begin(&s, T0, "http://pc/state.json", "http://pc/route.json");
     led_diag_state_http(&s, T0, 0, 0);
     led_diag_state_output(&s, LED_MODE_STALE, 0, 0, 0, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0, &out);
     check(out.http_ok == 0 && out.http_code == 0, "connection failure is http=0, code=0");
     check(out.json_ok == LED_STAGE_UNREACHED, "json not reached, not 'failed'");
@@ -63,6 +64,7 @@ int main(void)
     led_diag_state_begin(&s, T0 + 500000, NULL, NULL);
     led_diag_state_http(&s, T0 + 500000, 0, 500);
     led_diag_state_output(&s, LED_MODE_STALE, 0, 0, 0, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0 + 500000, &out);
     check(out.http_code == 500, "the status code is kept");
     check_streq(out.blank_reason, "the state document request returned a non-200 status",
@@ -73,6 +75,7 @@ int main(void)
     led_diag_state_http(&s, T0 + 600000, 1, 200);
     led_diag_state_json(&s, T0 + 600000, 0);
     led_diag_state_output(&s, LED_MODE_STALE, 0, 0, 0, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0 + 600000, &out);
     check(out.http_ok == 1, "the fetch did succeed");
     check(out.json_ok == 0, "and the parse did not - separately readable");
@@ -86,6 +89,7 @@ int main(void)
     led_diag_state_json(&s, T0 + 700000, 1);
     led_diag_state_spots(&s, T0 + 700000, 0);
     led_diag_state_output(&s, LED_MODE_STALE, 0, 0, 0, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0 + 700000, &out);
     check(out.json_ok == 1 && out.spots_ok == 0, "json ok, spots failed");
     check_streq(out.blank_reason, "the state document has no \"spots\" object",
@@ -98,6 +102,7 @@ int main(void)
     led_diag_state_spots(&s, T0 + 800000, 1);
     led_diag_state_fresh(&s, 0);
     led_diag_state_output(&s, LED_MODE_STALE, 0, 0, 0, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0 + 800000, &out);
     check(out.fresh_ok == 0, "freshness failed");
     check_streq(out.blank_reason, "the state document stopped changing (is main.py running?)",
@@ -112,6 +117,7 @@ int main(void)
     led_diag_state_document_ts(&s, T0 + 900000, 1796800000);
     led_diag_state_route(&s, 1, 1);
     led_diag_state_output(&s, LED_MODE_BUSINESS, 48, 46, 2, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_rmt(&s, 1);
     led_diag_state_read(&s, T0 + 900000, &out);
     check_streq(out.mode, "business", "mode follows the frame that was sent");
@@ -139,16 +145,24 @@ int main(void)
     led_diag_state_fresh(&s, 1);
     led_diag_state_route(&s, 0, 0);
     led_diag_state_output(&s, LED_MODE_BUSINESS, 48, 46, 2, 0, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, T0 + 1600000, &out);
     check(out.http_ok == 1 && out.route_http_ok == 0,
           "the state fetch and the route fetch are reported apart");
     check_streq(out.mode, "business", "a missing route does not black out the occupancy colours");
 
-    /* -- a new poll resets the pipeline -------------------------------------- */
+    /* -- a new poll starts a new pass ---------------------------------------- */
+    /* The reader sees the last *completed* pass: mid-poll it must still describe a moment that
+     * happened, not a half-reset pipeline next to the previous output mode. */
     led_diag_state_begin(&s, T0 + 1700000, NULL, NULL);
     led_diag_state_read(&s, T0 + 1700000, &out);
+    check(out.in_flight == 1, "a pass in progress is declared");
+    check(out.http_ok == 1, "and the stages still describe the last completed pass");
+    led_diag_state_end(&s);
+    led_diag_state_read(&s, T0 + 1700000, &out);
+    check(out.in_flight == 0, "the completed pass is no longer in flight");
     check(out.http_ok == LED_STAGE_UNREACHED && out.json_ok == LED_STAGE_UNREACHED,
-          "begin() clears the previous pass's answers");
+          "and a pass that never touched a stage reports not-reached");
 
     /* -- RMT: never sent is not "sent fine" ---------------------------------- */
     led_diag_state_init(&s);
@@ -164,6 +178,7 @@ int main(void)
     /* -- all UNKNOWN with a navigation target is not "dark" ------------------ */
     led_diag_state_init(&s);
     led_diag_state_output(&s, LED_MODE_BUSINESS, 48, 0, 0, 47, 1);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, 0, &out);
     check_streq(out.mode, "business", "one target pixel means the strip is not dark");
     check(out.bays_navigation == 1, "the target pixel is counted separately");
@@ -171,6 +186,7 @@ int main(void)
 
     /* -- all UNKNOWN with no target is dark, and says so -------------------- */
     led_diag_state_output(&s, LED_MODE_DARK_UNKNOWN, 48, 0, 0, 48, 0);
+    led_diag_state_end(&s);        /* the pass is complete: stages and mode now match */
     led_diag_state_read(&s, 0, &out);
     check_streq(out.mode, "dark-unknown", "no drawable bay and no target");
     check(strstr(out.blank_reason, "no navigation target") != NULL,

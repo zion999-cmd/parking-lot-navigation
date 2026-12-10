@@ -85,6 +85,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import device_registry                                          # noqa: E402
 from camera import CameraError, open_camera                    # noqa: E402
 from alignment import Aligner, transform_points                 # noqa: E402
 from detector import (DetectorParams, detect_bays, draw_debug,  # noqa: E402
@@ -1174,7 +1175,9 @@ def write_detected_spots(frame: np.ndarray, params: DetectorParams, args,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Auto-detect + hand-correct parking bay calibration.")
-    ap.add_argument("--source", default="http://192.168.3.118/stream")
+    ap.add_argument("--source", default=None,
+                    help="camera stream. Omitted or 'auto' resolves through the device registry "
+                         "(run/devices.json + the binding); an explicit URL is used verbatim")
     ap.add_argument("--backend", default="auto", choices=("auto", "opencv", "mjpeg"))
     ap.add_argument("--frame", help="use this still image instead of the live stream")
     ap.add_argument("--zoom", type=float, default=1.0, metavar="X",

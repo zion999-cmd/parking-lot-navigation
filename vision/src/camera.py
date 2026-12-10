@@ -90,6 +90,7 @@ class StreamStats:
     # -- address, when it can change under us --------------------------------
     source_switches: int = 0         # times the URL was replaced by a re-resolution
     last_switch_reason: str = ""     # why the URL changed (or why a switch was refused)
+    frames_discarded_on_switch: int = 0   # queued frames dropped because they were the old input
 
     def fps(self) -> float:
         dt = max(time.time() - self.started_at, 1e-6)
@@ -158,7 +159,7 @@ class MjpegHttpReader:
     _LENGTH_RE = re.compile(rb"Content-Length:\s*(\d+)", re.IGNORECASE)
 
     def __init__(self, url: str, timeout: float = 6.0, reconnect_delay: float = 1.0,
-                 threaded: bool = True, resolver=None):
+                 threaded: bool = True, resolver=None, watchdog: float = 1.0):
         """`resolver` re-resolves the address on every reconnect attempt.
 
         Supply it only when the address was *discovered*. An explicit `--source`, a still
@@ -168,6 +169,8 @@ class MjpegHttpReader:
         """
         self.url = url
         self.resolver = resolver
+        self.watchdog = watchdog
+        self._last_check = 0.0
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
         self.stats = StreamStats()
@@ -364,6 +367,61 @@ class MjpegHttpReader:
                         self._pending.popleft()
                         self.stats.skipped += 1
                     self._pending.append(frame)
+
+    def check_source(self, now: Optional[float] = None) -> bool:
+        """Actively verify that the current input is still the one we should be reading.
+
+        Called from the caller's loop, not only from `_reconnect`. A board that changes
+        address *while its old connection keeps streaming* was the case the reconnect-only
+        version could not see: the stream never dropped, so no reconnect ever happened, and the
+        reader stayed on a board that was no longer the target.
+
+        Returns True when the input is still valid.
+        """
+        if self.resolver is None:
+            return True                                  # explicit input: nothing to check
+        now = now if now is not None else time.time()
+        if self._last_check and (now - self._last_check) < self.watchdog:
+            return True
+        self._last_check = now
+
+        try:
+            candidate = self.resolver()
+        except Exception as exc:                          # noqa: BLE001
+            self.stats.last_switch_reason = f"resolver raised: {type(exc).__name__}: {exc}"
+            return True                                  # a broken resolver is not evidence
+        if not candidate:
+            # Ambiguous, unknown or unbound: the old connection is not a valid input any more,
+            # whatever it is still sending.
+            self.stats.last_switch_reason = "no usable address; the current input is not trusted"
+            self._drop_pending()
+            return False
+        if candidate == self.url:
+            return True
+        self.stats.last_switch_reason = f"{self.url} -> {candidate}"
+        self.force_reconnect(candidate)
+        return True
+
+    def _drop_pending(self) -> None:
+        """Throw away frames queued from the previous input.
+
+        They were decoded before the switch, so they describe the board we just left. Letting
+        them through would present the old picture as the new one for up to a second.
+        """
+        dropped = 0
+        with self._lock:
+            dropped = len(self._pending)
+            self._pending.clear()
+        self.stats.frames_discarded_on_switch += dropped
+
+    def force_reconnect(self, url: str) -> None:
+        """Switch input now: replace the URL, drop buffered frames, close the socket."""
+        with self._lock:
+            self.url = url
+        self._drop_pending()
+        self._close(f"switching to {url}")
+        self.stats.source_switches += 1
+        self.stats.last_disconnect_reason = f"switched to {url}"
 
     def _resolve_new_url(self) -> Optional[str]:
         """Ask the resolver for the current URL. None means "keep the one we have"."""
