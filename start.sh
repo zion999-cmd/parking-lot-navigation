@@ -48,6 +48,9 @@ RUN="$ROOT/run"
 # main.py needs OpenCV/numpy, which live in the vision environment; everything else
 # is standard library. Override with PY_VISION=... if the environment moves.
 PY_VISION="${PY_VISION:-/usr/local/Caskroom/miniconda/base/envs/vision-dev/bin/python}"
+#: The stack's services are started with PY_VISION when they (transitively) import numpy:
+#: serve.py, beacon.py, label_server.py and main.py. $PY_SYS is only for tools that are
+#: standard library only - the OTA server, and the small status helpers.
 PY_SYS="${PY_SYS:-python3}"
 
 # One definition, exported so serve.py, main.py, qr_data, the beacon and the OTA server all
@@ -536,8 +539,14 @@ cmd_start() {
     # of using only the addresses compiled into the firmware.
     if [ "$OPT_BEACON" = "1" ] && [ "$OPT_NO_BEACON" = "0" ]; then
         # shellcheck disable=SC2046  (targets never contain spaces)
+        # beacon.py imports device_registry, which imports contract -> road_network -> numpy.
+        # It ran on $PY_SYS until someone started the stack from a shell whose python3 had no
+        # numpy (the ESP-IDF env is the usual one): beacon died in the first second, and because
+        # the beacon is what keeps run/devices.json verified, the bound record went stale 20 s
+        # later, the vision input was refused, and the strip went dark-unknown. Same defect as
+        # serve.py below, and it looked like "beacon: DOWN" with nothing else to see.
         start_one beacon "" "cmd:tools/beacon.py" \
-            "$PY_SYS" -u "$ROOT/tools/beacon.py" --port "$BEACON_PORT" $(beacon_targets) || true
+            "$PY_VISION" -u "$ROOT/tools/beacon.py" --port "$BEACON_PORT" $(beacon_targets) || true
     fi
 
     # serve.py must be on 0.0.0.0: the device and the phone are other machines.
@@ -670,8 +679,10 @@ cmd_beacon() {
         info "beacon: already running (pid $pid)"
         return 0
     fi
+    # $PY_VISION, not $PY_SYS: see the note in cmd_start. beacon.py needs numpy through
+    # device_registry, and the interpreter that has the ESP-IDF toolchain does not have it.
     start_one beacon "" "cmd:tools/beacon.py" \
-        "$PY_SYS" -u "$ROOT/tools/beacon.py" --port "$BEACON_PORT" $(beacon_targets) || true
+        "$PY_VISION" -u "$ROOT/tools/beacon.py" --port "$BEACON_PORT" $(beacon_targets) || true
     say "  broadcasting every 2 s on UDP $BEACON_PORT; watch the board: ./start.sh status"
 }
 

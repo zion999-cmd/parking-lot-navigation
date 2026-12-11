@@ -316,3 +316,13 @@ LED 两条全黑链路哪条成立 | 仍未证实（需要串口 `led=` 与 PC �
 - ⚠️ `vision/config/parking_spots.json` **永不提交**（用户标定数据，含 `lot_region`）。
 - ⚠️ 固件编译需要 shim：`mkdir -p /tmp/py311 && ln -sf .../idf5.5_py3.11_env/bin/python /tmp/py311/python3`，
   否则 `idf.py build` 返回 127，`publish.sh` 会发旧二进制。
+- ⚠️ **shell 里的 `http_proxy` 会让测试假失败，也会让板子请求多绕一跳**。这台机器上
+  `http_proxy=http://127.0.0.1:7890`（Clash）且没设 `no_proxy`，于是 `urllib` **不绕过** 127.0.0.1：
+  进程内起的测试服务器，请求全被送进代理。实测：`test_qr.py` 两条必失败（代理把
+  `Host: 192.168.3.71:8010` 的请求挂住 5 s）；
+  `test_diagnostics_truth.py::test_camera_distinguishes_a_stall_from_a_disconnection` 不带 no_proxy 时
+  单跑 5 次出现 1 次超时（代理是**一个**成因，实测）；带 `no_proxy` 单跑 5/5 通过、
+  全量 6 次里仍偶发 1 次 —— 所以它**不是唯一成因**，负载下仍会踩到，别再用"负载敏感"一句话盖过去。
+  跑测试请用 `no_proxy=127.0.0.1,localhost,::1`（全量 695 passed，其后两次 686 passed 亦全绿）。
+  生产侧同样受影响：`serve/vision/beacon` 对 `192.168.3.118` 的请求也走代理（实测仍 0.06–0.14 s，
+  Clash 放行内网，所以现在没坏），但这是**多出来的一跳**，板子"时快时慢/超时"时先想到它。
