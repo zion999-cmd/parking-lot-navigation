@@ -561,6 +561,40 @@ LED 链 B（板子取不到文档） | ✅ `mode=dark-stale`、`status=stale`、
 
 ---
 
+## 10f. 现场反馈：`main.py` 单独跑 / `start.sh edit` 会"卡死然后自己退出"
+
+现象（用户报）：`python vision/src/main.py` 和 `start.sh edit` 都会莫名卡住，过一会儿自己强退。
+
+两个缺陷叠在一起，因果关系很直接：
+
+**① 能连上的板子被拒绝（准入判据少了一条证据链）。** 绑定记录 20 s 没有 beacon reply 就变 stale，
+而 `start.sh edit` 会**停掉整套服务**（含 beacon），单独跑 `main.py` 时也根本没有 beacon —— 于是
+`allows_business_data=False`，视觉**拒绝自己的板子**，而那块板子正把画面送进我们的 socket。
+`_resolve_bound()` 的 stale 分支本来就已经在做身份探测，只是把"探测答案是绑定设备"这个结果丢掉了。
+现在它算**准入证据**（`source=http-probe`、`state=verified`、理由里写清"no beacon reply for N s"）：
+beacon 说的和探测说的是同一件事，一个近、一个实时；记录本身仍然不被写。
+
+**② 拒绝分支不泵 GUI 事件（这才是"卡死"）。** 没有可信输入时那个分支只
+`if args.headless: time.sleep(0.05)` 然后 `continue` ——**窗口模式下从不调用 `cv2.waitKey`**：
+画面冻住、键盘失灵、macOS 转彩球，只能强杀。下面那个"还没有帧"的分支一直有这行（注释里写着
+上次修过同样的问题），拒绝分支漏了。恢复之后 `read()` 返回 `None` → 走"还没有帧"分支 →
+`> 20 s` → `error: no frames at all` → break，这就是"过了一会自己强退"。
+
+复现与验证（真机，`esp32-14c19f28a1c8`）：
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| beacon 停 27 s，`main.py --headless` | 每秒两行 `camera: target not admitted (stale: ...)`，从未开流 | `source: http://192.168.3.118/stream (discovered: http-probe, verified, device esp32-14c19f28a1c8)`，45 fps |
+| 同上，`main.py --window` | 窗口冻结（无 waitKey） | 进程存活、20 fps、可 q 退出 |
+| beacon 停 + 地址上没人答话 | 拒绝 | 仍拒绝（`registry-stale`，`allows_probe` 但仍不给业务数据） |
+| 重新 `./start.sh start` | — | 四个服务 up，`beacon: running`，13 占 / 35 空 |
+
+顺带说明：这也让 beacon 从"视觉输入的硬依赖"退回"发现与地址变化的来源"。`start.sh edit`
+不必再为视觉而保留 beacon，但它停掉整套服务仍有别的代价（`serve` 无状态源），所以没有改。
+
+
+---
+
 ## 11. 未验证（HARDWARE BLOCKED）
 
 | 项目 | 状态 |

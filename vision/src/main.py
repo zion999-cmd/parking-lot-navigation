@@ -1597,6 +1597,12 @@ def main() -> int:
                         stats=cam.stats,
                         input_error=f"input not trusted: {reason_now}",
                     )
+                    # Keep the window alive. This branch used to `continue` straight past cv2.waitKey in
+                    # window mode, so the GUI stopped pumping events entirely: the window froze (spinning
+                    # beachball on macOS), the keyboard was dead, and the only way out was to kill it. The
+                    # branch below has always done this; the one that runs when the input is refused did not.
+                    if not args.headless and (cv2.waitKey(30) & 0xFF) in (ord("q"), 27):
+                        break
                     if args.headless:
                         time.sleep(0.05)
                     continue

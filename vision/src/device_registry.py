@@ -57,7 +57,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import contract
 
@@ -418,8 +418,9 @@ class Resolver:
                           {"host": DEFAULT_HOST, "source": "default"},
                           "the compiled-in candidate address, never verified")
 
-    def _identity_conflict(self, bound_id: str, host: str, device: dict, now: float) -> str:
-        """Return the identity occupying `bound_id`'s address, or "" when there is none.
+    def _identity_conflict(self, bound_id: str, host: str, device: dict,
+                           now: float) -> Tuple[str, bool]:
+        """(the identity occupying `bound_id`'s address or "", whether the bound device answered).
 
         Two sources of evidence, and the newer one wins:
 
@@ -430,9 +431,13 @@ class Resolver:
         A probe that does not answer is *not* evidence of a conflict - a board busy with its single
         camera slot is not a different board - so only an answer naming another device revokes. The
         remembered conflict is kept until the bound device itself answers at that address.
+
+        The second element is what makes the probe useful in the other direction: an answer *from*
+        the bound device is the same claim the beacon makes, obtained directly and just now, so it
+        can stand in for a beacon record that has aged out.
         """
         if not host:
-            return ""
+            return ("", False)
         known = address_conflict(bound_id, host)
         # Always ask (budgeted). Returning the remembered conflict without asking would make the
         # revocation permanent: the only thing that can clear it is the bound device answering here.
@@ -440,11 +445,11 @@ class Resolver:
         answered = probe.get("ok") and probe.get("device_id")
         if answered and probe["device_id"] != bound_id:
             note_address_conflict(bound_id, host, probe["device_id"], now)
-            return probe["device_id"]
+            return (probe["device_id"], False)
         if answered:
             # The bound device itself answered here: the earlier conflict, if any, is history.
             forget_address_conflict(bound_id, host)
-            return ""
+            return ("", True)
         # No answer: not evidence either way, so fall back to what we saw before - unless the
         # record has been verified again since, which is newer evidence than the conflict.
         verified_at = device.get("verified_at")
@@ -453,8 +458,8 @@ class Resolver:
                         and known is not None
                         and verified_at > known[1])
         if known is not None and not newer_record:
-            return known[0]
-        return ""
+            return (known[0], False)
+        return ("", False)
 
     def _probe_candidate(self, host: str, source: str, now: float) -> Resolution:
         """Decide what a candidate address may be used for, by asking who answers there.
@@ -503,7 +508,7 @@ class Resolver:
             # belongs to this device. For an address about to be handed to a *business* consumer,
             # ask who is there. The probe is budgeted per address (PROBE_BUDGET_S), so this is one
             # request per window, never one per frame.
-            other = self._identity_conflict(bound_id, host, device, now)
+            other, _ = self._identity_conflict(bound_id, host, device, now)
             if other:
                 return Resolution("", "address-taken", STATE_UNKNOWN, device,
                                   f"{host} now answers as {other}, not the bound {bound_id}",
@@ -516,10 +521,24 @@ class Resolver:
             host = device.get("host", "")
             # Same question as the verified branch, and the same memory of the answer: a stale record
             # whose address now answers as another device is not this installation's board.
-            other = self._identity_conflict(bound_id, host, device, now)
+            other, confirmed = self._identity_conflict(bound_id, host, device, now)
             if other:
                 return Resolution("", "address-taken", STATE_UNKNOWN, device,
                                   f"{host} now answers as {other}, not the bound {bound_id}",
+                                  bound_id=bound_id,
+                                  generation=int(device.get("generation") or 0))
+            if confirmed:
+                # The beacon's record has aged out, but the address answers as the bound device
+                # *now*. That is the same claim the beacon makes, obtained directly - refusing it
+                # would mean refusing a board that is streaming into our own socket, which is what
+                # made `main.py` alone (and `start.sh edit`, which stops the beacon) look hung.
+                verified_at = device.get("verified_at")
+                age = f"{now - verified_at:.0f} s" if isinstance(verified_at, (int, float)) \
+                    else "unknown"
+                fresh = dict(device, source="http-probe", verified_at=now)
+                return Resolution(host, "http-probe", STATE_VERIFIED, fresh,
+                                  f"the bound device {bound_id} answered at {host} just now "
+                                  f"(no beacon reply for {age})",
                                   bound_id=bound_id,
                                   generation=int(device.get("generation") or 0))
             return Resolution(host, "registry-stale", STATE_STALE, device,

@@ -2597,3 +2597,75 @@ def test_a_snapshot_of_the_old_generation_is_not_offered_to_the_new_one():
         assert "not reported" in states["B1"]["reason"], states["B1"]
     finally:
         poller.stop()
+
+
+def test_a_stale_record_is_admitted_when_the_address_answers_as_the_bound_device(sandbox):
+    """The beacon is not the only way to know who is there.
+
+    When the beacon stops (it is stopped by `start.sh edit`, and it is not running when someone
+    starts main.py alone) the record ages past STALE_AFTER_S. The board is still streaming into our
+    socket, and the identity probe says it is the bound device - refusing that made main.py look
+    hung: its window stopped pumping events and it eventually exited with "no frames at all".
+    """
+    now = time.time()
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now - device_registry.STALE_AFTER_S - 5)
+    bind(sandbox, "esp32-aaaa1111")
+
+    def probe(host, timeout=2.0):
+        return {"ok": True, "device_id": "esp32-aaaa1111", "firmware": "0.3.3", "reason": ""}
+
+    original = device_registry.probe_identity
+    device_registry.probe_identity = probe
+    device_registry.forget_probe("10.0.0.5")
+    try:
+        later = now
+        result = resolver(sandbox["devices"], later).resolve(later)
+        assert result.state == device_registry.STATE_VERIFIED, result
+        assert result.source == "http-probe", result
+        assert result.host == "10.0.0.5"
+        assert result.allows_business_data, "a board that answers as ours may be read"
+        assert "no beacon reply" in result.reason, result.reason
+        # The record itself is untouched: this is a per-resolution finding, not a write.
+        device = device_registry.Registry(sandbox["devices"]).devices()["esp32-aaaa1111"]
+        assert device["verified_at"] == now - device_registry.STALE_AFTER_S - 5
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.5")
+
+
+def test_a_stale_record_stays_refused_when_nobody_answers_at_the_address(sandbox):
+    """The other half: no beacon reply *and* no answer means we cannot vouch for it."""
+    now = time.time()
+    see(sandbox, "esp32-aaaa1111", "10.0.0.5", now - device_registry.STALE_AFTER_S - 5)
+    bind(sandbox, "esp32-aaaa1111")
+
+    def probe(host, timeout=2.0):
+        return {"ok": False, "device_id": "", "firmware": "", "reason": "timed out"}
+
+    original = device_registry.probe_identity
+    device_registry.probe_identity = probe
+    device_registry.forget_probe("10.0.0.5")
+    try:
+        result = resolver(sandbox["devices"], now).resolve(now)
+        assert result.state == device_registry.STATE_STALE, result
+        assert not result.allows_business_data
+        assert result.host == "10.0.0.5", "a stale address is still worth probing"
+        assert result.allows_probe
+    finally:
+        device_registry.probe_identity = original
+        device_registry.forget_probe("10.0.0.5")
+
+
+def test_the_refusal_branch_keeps_the_window_alive():
+    """Source-level, because the defect is a missing call on a path only a human sees.
+
+    Without `cv2.waitKey` the HighGUI window stops pumping events: frozen picture, dead keyboard,
+    beachball - and the process then exits by itself with "no frames at all" once it recovers.
+    """
+    import inspect
+    import main
+    source = inspect.getsource(main.main)
+    untrusted = source[source.index("if not cam.check_source():"):]
+    untrusted = untrusted[:untrusted.index("fresh = still_frame")]
+    assert "cv2.waitKey" in untrusted, "the refusal branch never pumps the GUI event loop"
+    assert 'ord("q")' in untrusted, "the refusal branch cannot be quit from the keyboard"
