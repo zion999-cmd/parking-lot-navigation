@@ -3,6 +3,7 @@
 #include "camera_diag.h"
 #include "diag_http.h"
 #include "mag.h"
+#include "provisioning.h"
 #include "rfid.h"
 
 #include <stdio.h>
@@ -367,6 +368,32 @@ static esp_err_t ota_check_handler(httpd_req_t *req)
                      "{\"accepted\":%s,\"running_version\":\"%s\",\"last_result\":\"%s\"}\n",
                      accepted ? "true" : "false", ota_running_version(), ota_last_result());
     return httpd_resp_send(req, body, n);
+}
+
+/*
+ * POST /api/wifi/clear - forget the saved network and open the selection portal.
+ *
+ * The same thing `clearwifi` does on the serial console and the BOOT button does on the
+ * board, for when the board is reachable but the network it is on is not the one it should
+ * be on: open it from a phone browser on the same Wi-Fi. POST only - a GET that silently
+ * dropped the board off its network would be a link somebody could tap by accident.
+ *
+ * The reply is sent first: entering provisioning shuts this server down, which is what
+ * frees port 80 for the portal.
+ */
+static esp_err_t wifi_clear_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_status(req, "202 Accepted");
+    char body[160];
+    int n = snprintf(body, sizeof(body),
+                     "{\"accepted\":true,\"state\":\"%s\",\"portal\":\"%s\"}\n",
+                     provisioning_state_name(), wifi_ap_url());
+    httpd_resp_send(req, body, n);
+
+    provisioning_clear_credentials();
+    return ESP_OK;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -829,6 +856,12 @@ httpd_uri_t index_uri = {
         .handler = mag_handler,
         .user_ctx = NULL,
     };
+    static const httpd_uri_t wifi_clear_uri = {
+        .uri = "/api/wifi/clear",
+        .method = HTTP_POST,
+        .handler = wifi_clear_handler,
+        .user_ctx = NULL,
+    };
 
     httpd_uri_t ota_uri = {
         .uri = STREAM_OTA_CHECK_PATH,
@@ -849,6 +882,7 @@ httpd_uri_t index_uri = {
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &bench_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &mag_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &wifi_clear_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &rfid_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &qr_uri));
 

@@ -210,6 +210,9 @@ BOARD_ROUTE_NOTES = {
                          "（注册函数没有调用点），实测 404；现在已接上"),
     "/api/ota/check": ("POST", "主动操作", "触发一次固件升级检查。会访问网络拉清单，秒级返回"),
     "/api/bench": ("POST", "主动操作", "纯相机吞吐测量，固定跑 20 秒，期间独占帧队列，现有 vision 会掉帧"),
+    "/api/wifi/clear": ("POST", "主动操作",
+                        "抹掉保存的 Wi-Fi 并进入配网门户（等同串口 clearwifi / 长按 BOOT 5 秒）。"
+                        "答复先发，随后应用服务器关闭、80 端口交给门户"),
 }
 
 # Declared in the firmware source but never registered with the HTTP server: camera_diag_register()

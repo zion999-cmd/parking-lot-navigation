@@ -100,6 +100,32 @@ menu "Parking Lot Camera"
             committed, so HTTP is not trusted blindly. An https:// URL also
             works and is validated against the ESP x509 root bundle.
 
+
+    config PROVISION_BUTTON_GPIO
+        int "Re-provisioning button GPIO (-1 = none)"
+        range -1 48
+        default 0
+        help
+            Hold this button low for PROVISION_BUTTON_HOLD_MS to erase the saved Wi-Fi
+            network and re-enter the selection portal.
+
+            GPIO0 is the BOOT button on this module and is otherwise unused (camera 4-18,
+            TFT 19/20/21/38/45/47, console 43/44, strip 14, gate 39/40, magnetometers
+            41/42, RFID 1/2). It is the only way back to the portal that does not need the
+            network at all: the board is often *associated* to a network that does not work
+            (a venue AP, a hotspot with everything on it), so neither the 60 s association
+            timeout nor the 5 min link-loss fallback ever fires, and the USB serial console
+            is not always within reach. Set -1 to disable.
+
+    config PROVISION_BUTTON_HOLD_MS
+        int "How long the button must be held (ms)"
+        range 1000 30000
+        default 5000
+        help
+            Deliberately long: this erases the saved network, and the board leaves the
+            Wi-Fi it is on. Five seconds cannot be done by accident while handling the
+            board, and it is short enough to do on purpose without a stopwatch.
+
 endmenu
 
 menu "Parking Lot Bay Lights (WS2812B)"

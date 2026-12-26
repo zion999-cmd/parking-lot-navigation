@@ -399,7 +399,10 @@ port_answers() {                            # ready-check for the HTTP services
     # Silent, but the exit status is the answer: -f turns an HTTP error into failure too.
     # Without -f this returned 0 for a closed port as well, so every readiness check and
     # the "serve.py is not answering" warning were dead.
-    curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$1/" 2>/dev/null
+    # 5 s, not 2: on a poor Wi-Fi (measured: 1.6 s RTT, 50% loss) serve answers in ~2 s, and a
+    # 2 s cap reported a healthy server as DOWN - which is exactly what "the stack will not
+    # start" looked like from the outside (/api/overview measured 1.99 s on that network).
+    curl -sf --max-time 5 -o /dev/null "http://127.0.0.1:$1/" 2>/dev/null
 }
 
 # --------------------------------------------------------------------------
@@ -750,9 +753,21 @@ cmd_status() {
             why="$(grep -aoE 'error: could not open[^\n]*|could not read video stream[^\n]*' "$RUN/vision.log" 2>/dev/null | tail -1)"
             [ -n "$why" ] || why="$(grep -aoE 'rc=[0-9]+' "$RUN/vision.log" 2>/dev/null | tail -1)"
             [ -n "$why" ] && printf '  %-8s   why: %s\n' "" "${why:0:96}"
+            # Two numbers, because one of them misleads on its own: the log is append-only, so a total
+            # of 56367 restarts says nothing about now (it accumulated over weeks). What matters is how
+            # many happened recently.
             tries="$(grep -ac 'main.py exited' "$RUN/vision.log" 2>/dev/null || echo 0)"
+            recent="$(awk -v now="$(date +%s)" '
+                match($0, /at [0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+                    t = substr($0, RSTART + 3, 8); split(t, a, ":");
+                    sec = a[1] * 3600 + a[2] * 60 + a[3];
+                    d = ((now % 86400) - sec + 86400) % 86400;
+                    if (d <= 600) n++
+                }
+                END { print n + 0 }' "$RUN/vision.log" 2>/dev/null)"
             if [ "${tries:-0}" -gt 0 ]; then
-                printf '  %-8s   main.py has exited and restarted %s time(s) - see run/vision.log\n' "" "$tries"
+                printf '  %-8s   main.py exited %s time(s) in the last 10 min (log total %s) - see run/vision.log\n' \
+                    "" "${recent:-0}" "$tries"
             fi
         fi
     done

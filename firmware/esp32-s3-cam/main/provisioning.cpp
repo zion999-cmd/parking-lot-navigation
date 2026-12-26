@@ -7,6 +7,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
+#include <driver/gpio.h>
 #include <esp_console.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -284,6 +285,63 @@ static void timeout_cb(void *arg)
     post(EVT_TIMEOUT, NULL);        /* esp_timer task - must not do real work */
 }
 
+/*
+ * The way back to the portal that needs no network at all.
+ *
+ * Provisioning is entered on its own only when the board cannot associate (60 s) or loses
+ * the link for good (5 min). A board that is *associated* to a network that does not work -
+ * a venue AP, a hotspot with everything piled on it - sits there forever with no way to
+ * choose another one, short of a USB cable and the serial console. Holding the BOOT button
+ * erases the saved network and opens the portal, which is the same thing 'clearwifi' does.
+ */
+#if CONFIG_PROVISION_BUTTON_GPIO >= 0
+
+static void reprovision_button_task(void *arg)
+{
+    (void)arg;
+
+    const gpio_num_t pin = (gpio_num_t)CONFIG_PROVISION_BUTTON_GPIO;
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << CONFIG_PROVISION_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&io) != ESP_OK) {
+        ESP_LOGE(TAG, "could not configure GPIO%d as the provisioning button",
+                 CONFIG_PROVISION_BUTTON_GPIO);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    const int step_ms = 50;
+    int held_ms = 0;
+    bool fired = false;
+
+    while (true) {
+        if (gpio_get_level(pin) == 0) {
+            held_ms += step_ms;
+            if (held_ms >= CONFIG_PROVISION_BUTTON_HOLD_MS && !fired) {
+                fired = true;                      /* one action per press, not one per tick */
+                ESP_LOGW(TAG, "GPIO%d held for %d ms: erasing the saved Wi-Fi and opening the portal",
+                         CONFIG_PROVISION_BUTTON_GPIO, held_ms);
+                if (s_state == PROV_PROVISIONING) {
+                    ESP_LOGW(TAG, "the portal is already up");
+                } else {
+                    post(EVT_CLEAR_CREDENTIALS, NULL);
+                }
+            }
+        } else {
+            held_ms = 0;
+            fired = false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(step_ms));
+    }
+}
+
+#endif /* CONFIG_PROVISION_BUTTON_GPIO >= 0 */
+
 static void prov_task(void *arg)
 {
     (void)arg;
@@ -334,6 +392,15 @@ void provisioning_start(void)
 
     wifi_set_event_callback(on_wifi_event);
     s_started = true;
+
+#if CONFIG_PROVISION_BUTTON_GPIO >= 0
+    if (xTaskCreate(reprovision_button_task, "prov_button", 2560, NULL, 2, NULL) == pdPASS) {
+        ESP_LOGI(TAG, "Hold GPIO%d for %d ms to erase the saved Wi-Fi and open the portal",
+                 CONFIG_PROVISION_BUTTON_GPIO, CONFIG_PROVISION_BUTTON_HOLD_MS);
+    } else {
+        ESP_LOGE(TAG, "could not start the provisioning-button task");
+    }
+#endif
 
     ESP_LOGI(TAG, "Saved Wi-Fi credentials in NVS: %d", wifi_saved_count());
     start_station_attempt();
